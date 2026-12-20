@@ -17,10 +17,11 @@ import logging;
 // every value, keeps them in bin\fcse.ini under [FC2JackalFix] and gives each one a row on its Mod
 // Configuration Menu, so this module has no file of its own to read or watch.
 //
-// The enum below and PrefSpecs are positional against each other, and the enum mirrors the one in
-// source/core/settings.ixx so that no feature module has to change: keep all three in step.
+// The enum and PrefSpecs are written by tools/fcse/generate.py from source/core/settings.ixx,
+// source/ui/jackalfixmenu.ixx and the shipped FC2JackalFix.ini: do not edit them by hand.
 export enum Pref
 {
+    // <generated:prefs>
     PREF_SKIPINTRO,
     PREF_SKIPTITLESCREEN,
     PREF_SKIPTUTORIALS,
@@ -42,11 +43,17 @@ export enum Pref
     PREF_HIGHPRECISIONTIMER,
     PREF_SKIPSYSTEMDETECTION,
     PREF_LARGEADDRESSAWARE,
+    PREF_PAUSEONFOCUSLOSS,
     PREF_MAXFRAMERATE,
+    PREF_SMAA,
     PREF_ANISOTROPICFILTERING,
-    PREF_NORIMLIGHTING,
-    PREF_NOSPRINTAIMBLUR,
+    PREF_SHADOWFILTERING,
+    PREF_RIMLIGHTING,
+    PREF_SPRINTAIMBLUR,
     PREF_SATURATION,
+    PREF_CONSOLEGAMMA,
+    PREF_VOLUMETRICFOG,
+    PREF_VOLUMETRICCLOUDS,
     PREF_BEYONDULTRAGEOMETRY,
     PREF_BEYONDULTRASHADOWS,
     PREF_SHADOWRESOLUTION,
@@ -60,9 +67,10 @@ export enum Pref
     PREF_UTILISATION,
     PREF_LIMITEDSAVING,
     PREF_CONSOLEAUTOSAVES,
-    PREF_NOBLINKINGITEMS,
-    PREF_NOHITINDICATOR,
+    PREF_BLINKINGITEMS,
+    PREF_HITINDICATORS,
     PREF_HUDFADEOUT,
+    PREF_HUDOFFSETS,
     PREF_PREDECESSORTAPES,
     PREF_MACHETES,
     PREF_DEBUGINVINCIBILITY,
@@ -73,8 +81,10 @@ export enum Pref
     PREF_DEBUGNOCLIPKEY,
     PREF_DEBUGFREECAM,
     PREF_DEBUGFREECAMKEY,
+    PREF_DEBUGCAPTUREKEY,
 
     COUNT,
+    // </generated:prefs>
 };
 
 enum PrefKind
@@ -169,83 +179,88 @@ static constexpr PrefSpec TextInt(const char* pName, const char* pDefault, bool 
     return { .nKind = KIND_TEXT_INT, .pName = pName, .bDisabled = bDisabled, .pDefaultText = pDefault };
 }
 
-// The choice lists, as the ASI build's own menu offers them.
-
-static const int         DisplayModeValues[]{ 1, 2, 3 };
-static const char* const DisplayModeLabels[]{ "Fullscreen", "Borderless", "Windowed" };
-
-static const int         ScalingFilterValues[]{ 0, 1 };
-static const char* const ScalingFilterLabels[]{ "Point", "Bilinear" };
-
-static const int         MaxFrameRateValues[]{ 0, 1, 30, 60, 72, 75, 90, 120, 144, 165, 180, 240 };
-static const char* const MaxFrameRateLabels[]{ "Unlocked", "Screen Refresh", "30Hz", "60Hz", "72Hz",
-                                               "75Hz", "90Hz", "120Hz", "144Hz", "165Hz", "180Hz", "240Hz" };
-
-static const int         AnisotropyValues[]{ 0, 2, 4, 8, 16 };
-static const char* const AnisotropyLabels[]{ "Game default", "2x", "4x", "8x", "16x" };
-
-static const int         BeyondUltraValues[]{ 0, 1, 2, 3 };
-static const char* const BeyondUltraLabels[]{ "Default", "2x", "4x", "Max draw distance" };
-
-static const int         BeyondUltraGeometryValues[]{ 0, 1, 2, 3, 4 };
-static const char* const BeyondUltraGeometryLabels[]{ "Default", "2x", "4x", "6x", "Max draw distance" };
-
-static const int         BeyondUltraShadowValues[]{ 0, 1 };
-static const char* const BeyondUltraShadowLabels[]{ "Default", "Max draw distance" };
-
-static const int         SkipTutorialsValues[]{ 0, 1, 2 };
-static const char* const SkipTutorialsLabels[]{ "Off", "Pop-ups", "Pop-ups and hints" };
-
-static const int         HudFadeOutValues[]{ -2, 1, 2, 0, 5, 8, 10, 15, 20, 30, 60, -1 };
-static const char* const HudFadeOutLabels[]{ "HUD Always Hidden", "1s", "2s", "3s (Default)", "5s",
-                                             "8s", "10s", "15s", "20s", "30s", "60s", "HUD Always Visible" };
-
+// The choice lists as the ASI build's own menu offers them, then one spec per Pref in enum order.
 // Defaults are the shipped FC2JackalFix.ini's rather than ReadIniSettings' fallbacks: the shipped
 // file is what a player installing the ASI build actually runs with.
+// <generated:specs>
+static const int         SkipTutorialsValues[]{ 0, 1, 2 };
+static const char* const SkipTutorialsLabels[]{ "Off", "Pop-ups", "Pop-ups and hints" };
+static const int         MaxFrameRateValues[]{ 30, 60, 75, 90, 120, 144, 165, 240, 360, 1, 0 };
+static const char* const MaxFrameRateLabels[]{ "30Hz", "60Hz", "75Hz", "90Hz", "120Hz", "144Hz", "165Hz", "240Hz", "360Hz", "Screen Refresh", "Unlocked" };
+static const int         AnisotropyValues[]{ 0, 2, 4, 8, 16 };
+static const char* const AnisotropyLabels[]{ "Default", "2x", "4x", "8x", "16x" };
+static const int         ShadowFilteringValues[]{ 0, 1 };
+static const char* const ShadowFilteringLabels[]{ "Sharp", "Soft (Default)" };
+static const int         BeyondUltraGeometryValues[]{ 0, 1, 2, 3, 4 };
+static const char* const BeyondUltraGeometryLabels[]{ "Default", "2x", "4x", "6x", "Max draw distance" };
+static const int         BeyondUltraShadowValues[]{ 0, 1 };
+static const char* const BeyondUltraShadowLabels[]{ "Default", "Max draw distance" };
+static const int         ShadowResolutionValues[]{ 2048, 3072, 4096 };
+static const char* const ShadowResolutionLabels[]{ "2048x2048 (Ultra High)", "3072x3072", "4096x4096" };
+static const int         BeyondUltraValues[]{ 0, 1, 2, 3 };
+static const char* const BeyondUltraLabels[]{ "Default", "2x", "4x", "Max draw distance" };
+static const int         DisplayModeValues[]{ 1, 2, 3 };
+static const char* const DisplayModeLabels[]{ "Fullscreen", "Borderless", "Windowed" };
+static const int         ScalingFilterValues[]{ 0, 1 };
+static const char* const ScalingFilterLabels[]{ "Point", "Bilinear" };
+static const int         CpuAffinityValues[]{ 0, 1, 2, 4, 6, 8, 12, 16 };
+static const char* const CpuAffinityLabels[]{ "All CPUs", "1", "2", "4", "6", "8", "12", "16" };
+static const int         HudFadeOutValues[]{ -2, 1, 2, 0, 5, 8, 10, 15, 20, 30, 60, -1 };
+static const char* const HudFadeOutLabels[]{ "HUD Always Hidden", "1s", "2s", "3s (Default)", "5s", "8s", "10s", "15s", "20s", "30s", "60s", "HUD Always Visible" };
+static const int         HudOffsetsValues[]{ 0, 1 };
+static const char* const HudOffsetsLabels[]{ "Console", "PC" };
+
 static const PrefSpec PrefSpecs[]
 {
-    Boolean("Skip Intro", 1),
+    Boolean("Skip Intros", 1),
     Boolean("Skip Title Screen", 1),
     Enumeration("Skip Tutorials", 0, SkipTutorialsValues, SkipTutorialsLabels),
-    Steps("Field of View", 91.31f, 4500, 14000, 500, 100.0f, "%g"),
-    Steps("Viewmodel FOV", 75.0f, 4500, 14000, 500, 100.0f, "%g"),
-    Steps("Ironsight FOV", 59.85f, 2000, 14000, 500, 100.0f, "%g", true),
-    Steps("Vehicle FOV", 91.31f, 4500, 14000, 500, 100.0f, "%g", true),
-    Boolean("Remove Mouse Speed Cap", 1),
-    Steps("Mouse Look Sensitivity", 1.0f, 10, 500, 5, 100.0f, "%.2f"),
-    Steps("Controller Look Sensitivity", 1.0f, 5, 200, 5, 100.0f, "%.2f"),
+    Steps("Field of View", 91.31f, 4500, 14000, 100, 100.0f, "%g"),
+    Steps("Viewmodel Field of View", 75.0f, 4500, 14000, 100, 100.0f, "%g"),
+    Steps("Ironsight Field of View", 59.85f, 2000, 14000, 100, 100.0f, "%g", true),
+    Steps("Vehicle Field of View", 91.31f, 4500, 14000, 100, 100.0f, "%g", true),
+    Boolean("Mouse Speed Cap", 0),
+    Steps("Mouse Look Sensitivity", 1.0f, 10, 500, 10, 100.0f, "%.1f"),
+    Steps("Controller Look Sensitivity", 1.0f, 10, 500, 10, 100.0f, "%.1f"),
     BooleanFloat("Sprint Turn Modifier", 1.0f),
     Boolean("Aim Toggle", 1),
     Boolean("Sprint Toggle", 1),
     Boolean("Controller Aim Toggle", 1),
-    Boolean("Aim Assist", 1),
+    Boolean("Controller Aim Assist", 1),
     Boolean("Custom Binds", 1),
-    Boolean("Vibration", 1),
+    Slider("Controller Vibration", 100, 0, 200),
     Boolean("Controller Prompts", 1),
     Boolean("High Precision Timer", 1),
     Boolean("Skip System Detection", 0),
     None(), // PREF_LARGEADDRESSAWARE: FCSE.exe is linked large address aware already
+    Boolean("Pause On Focus Loss", 1),
     Enumeration("Max Frame Rate", 1, MaxFrameRateValues, MaxFrameRateLabels),
+    Boolean("SMAA", 0),
     Enumeration("Anisotropic Filtering", 16, AnisotropyValues, AnisotropyLabels),
-    Boolean("No Rim Lighting", 0),
-    Boolean("No Sprint And Aim Blur", 0),
+    Enumeration("Shadow Filtering", 1, ShadowFilteringValues, ShadowFilteringLabels),
+    Boolean("Rim Lighting", 1),
+    Boolean("Sprint And Aim Blur", 1),
     Steps("Saturation", 0.5f, 0, 100, 5, 100.0f, "%.2f"),
+    Boolean("Console Gamma", 1),
+    Boolean("Volumetric Fog", 0),
+    Boolean("Volumetric Clouds", 0),
     Enumeration("Beyond Ultra Geometry", 0, BeyondUltraGeometryValues, BeyondUltraGeometryLabels),
     Enumeration("Beyond Ultra Shadows", 0, BeyondUltraShadowValues, BeyondUltraShadowLabels),
-    None(), // PREF_SHADOWRESOLUTION: read by nothing today, so it would be a dead key in fcse.ini
+    Enumeration("Beyond Ultra Shadow Resolution", 2048, ShadowResolutionValues, ShadowResolutionLabels),
     Enumeration("Beyond Ultra Terrain", 0, BeyondUltraValues, BeyondUltraLabels),
     Enumeration("Display Mode", 2, DisplayModeValues, DisplayModeLabels),
     TextInt("Internal Resolution X", "0"),
     TextInt("Internal Resolution Y", "0"),
     Enumeration("Scaling Filter", 1, ScalingFilterValues, ScalingFilterLabels),
     Boolean("FPS Counter", 0),
-    Slider("CPU Affinity", 0, 0, 64),
+    Enumeration("CPU Affinity", 0, CpuAffinityValues, CpuAffinityLabels),
     Boolean("Improved Utilisation", 1),
     Boolean("Limited Saving", 0),
     Boolean("Console Autosaves", 1),
-    Boolean("No Blinking Items", 0),
-    Boolean("No Hit Indicator", 0),
+    Boolean("Blinking Items", 1),
+    Boolean("Hit Indicators", 1),
     Enumeration("HUD Fade Out", 0, HudFadeOutValues, HudFadeOutLabels),
+    Enumeration("HUD Offsets", 0, HudOffsetsValues, HudOffsetsLabels),
     Boolean("Predecessor Tapes", 1),
     Boolean("Machetes", 1),
     Boolean("Invincibility", 0, true),
@@ -256,7 +271,9 @@ static const PrefSpec PrefSpecs[]
     Text("Noclip Key", "F1", true),
     Boolean("Freecam", 0, true),
     Text("Freecam Key", "F2", true),
+    Text("Capture Key", "", true),
 };
+// </generated:specs>
 
 // The table is indexed by Pref, and a short one would zero-fill rather than complain: the missing
 // entries would read as KIND_NONE and simply never be offered.
@@ -581,8 +598,11 @@ void BindFloat(T& target, Pref pref)
     ApplyAndWatch([&target, pref]() { target = JackalFixSettings.GetFloat(pref); });
 }
 
-// Byte patch written while the setting is on, restored while it is off.
-export void BindPatch(raw_mem& patch, Pref pref)
+// Byte patch written while the setting matches bPatchWhenOn, restored otherwise.
+export void BindPatch(raw_mem& patch, Pref pref, bool bPatchWhenOn = true)
 {
-    ApplyAndWatch([&patch, pref]() { patch.Set(JackalFixSettings.GetInt(pref) != 0); });
+    ApplyAndWatch([&patch, pref, bPatchWhenOn]()
+    {
+        patch.Set((JackalFixSettings.GetInt(pref) != 0) == bPatchWhenOn);
+    });
 }

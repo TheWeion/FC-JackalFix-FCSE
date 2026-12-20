@@ -44,6 +44,11 @@ public:
         return m_original ? original<RetT(__fastcall*)(Args...)>()(args...) : RetT();
     }
 
+    template <typename RetT = void, typename... Args>
+    RetT thiscall(Args... args) {
+        return m_original ? original<RetT(__thiscall*)(Args...)>()(args...) : RetT();
+    }
+
 private:
     void* m_original = nullptr;
 };

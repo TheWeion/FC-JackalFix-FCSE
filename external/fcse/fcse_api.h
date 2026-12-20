@@ -1,5 +1,5 @@
-// Vendored verbatim from FCSE's tools/FCSE/include/fcse_api.h at FCSE_API_VERSION 7.
-// Re-copy it rather than editing here; the loader and the plugin must agree exactly.
+// Vendored verbatim from FCSE's tools/FCSE/include/fcse_api.h at tag fcse-1.5.1.
+// Re-run tools/fcse/update_fcse_api.sh rather than editing here; the loader and the plugin must agree exactly.
 
 // Public ABI for FCSE (Far Cry Script Extender) plugins.
 //
@@ -10,24 +10,20 @@
 // This header has no dependency on the rest of the FCSE source tree - copy it into a plugin
 // project as-is. It is the only file a plugin needs.
 //
-// C plugins get the struct and its function pointers. C++ plugins additionally get the
-// Relocation helpers at the bottom, which are what most plugins should use for engine
-// addresses.
+// C plugins get the struct and its function pointers. C++ plugins additionally get the helpers at
+// the bottom: Relocation, which is what most plugins should use for engine addresses, and Logf, for
+// a formatted log line.
 #pragma once
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define FCSE_API_VERSION 7
+#define FCSE_API_VERSION 10
 
 // Which Dunia.dll the game is running. Far Cry 2 v1.03 shipped as two different PC builds whose
 // images place the same code at different addresses, so a raw RVA is only ever true of one of them.
@@ -87,9 +83,12 @@ typedef void (*FCSE_AddFunctionCBFn)(void* fn, const char* name);
 
 // Detours `target` to `detour`. On success, `*original` receives a callable trampoline that runs
 // the original function's overwritten prologue before jumping back into the rest of the original
-// function - call through it to preserve original behavior around your hook. Returns false (and
-// logs why) if `target` is null, its first instructions cannot be relocated, or another plugin's
-// hook already displaced the bytes there - FCSE does not chain hooks, first claimant wins.
+// function - call through it to preserve original behavior around your hook.
+//
+// Hooks stack: any number can share a `target`, the last installed running first, and `*original`
+// leads to the one beneath yours - so a detour that never calls it hides the call from all of them.
+// Returns false (and logs why) if `target` is null, cannot be relocated, or its 5-byte jump would
+// overlap the bytes another hook displaced without starting exactly where that hook does.
 typedef bool (*FCSE_HookFn)(void* target, void* detour, void** original);
 
 typedef union FCSE_Xmm {
@@ -113,19 +112,21 @@ typedef void (*FCSE_MidHookHandler)(FCSE_MidHookContext* ctx);
 // Runs `handler` just before the instruction at `target`, handing it every register of that moment
 // in `ctx`. Writes to the general registers and eflags take effect when the instruction resumes;
 // `esp` is read-only, `eip` is where execution continues. `target` is any instruction boundary,
-// found with FindPattern (the address library only knows function starts). Same first-claimant
-// rule as Hook, over the same displaced byte ranges.
+// found with FindPattern (the address library only knows function starts). Stacks and fails as
+// Hook does: a handler sees the registers as the handlers before it left them, and moving `eip`
+// skips every hook installed before it.
 typedef bool (*FCSE_MidHookFn)(void* target, FCSE_MidHookHandler handler);
 
 // Overwrites `size` bytes at `address` with `data` (handles the VirtualProtect dance so `address`
 // doesn't need to already be writable). Returns false (and logs why) if the byte range overlaps a
 // range a *different* plugin already patched this run - overlapping your own earlier patch is
-// fine. Meant for the same kind of small constant/branch-flip edit as reverse/patch_*.py apply
-// statically to Dunia.dll on disk, just live and in-process instead.
+// fine. Meant for small constant/branch-flip edits, made live and in-process instead of to
+// Dunia.dll on disk.
 typedef bool (*FCSE_PatchFn)(void* address, const void* data, size_t size);
 
 // Writes one line to bin\fcse.log, tagged with the calling plugin's own module name (resolved
 // automatically - no need to pass an identifier). See the FCSE README for the exact line format.
+// C++ plugins can format the line with FCSE::Logf.
 typedef void (*FCSE_LogFn)(const char* message);
 
 // Tier 4: persistent, player-editable settings.
@@ -268,15 +269,60 @@ typedef struct FCSE_Setting {
 typedef bool (*FCSE_RegisterSettingsFn)(const char* pluginName, const FCSE_Setting* settings,
                                          size_t settingCount);
 
+// Sets any plugin's registered setting from text spelled as bin\fcse.ini spells it, for this session
+// only: the owner's onChanged fires and the file keeps its value. Call from the game thread. False,
+// and logged, when no setting of that plugin and name exists or the text is not a value of its type.
+typedef bool (*FCSE_SetSettingFn)(const char* pluginName, const char* settingName, const char* value);
+
+// Messaging between plugins. A channel is a name the plugins that use it agree on; FCSE knows none
+// of them, and the bytes sent on one mean whatever its listener documents.
+//
+// A message as a listener gets it: the sending plugin's module name, resolved as its log tag is, and
+// the bytes it sent. Both are valid for the call only.
+typedef void (*FCSE_MessageFn)(const char* sender, const void* data, size_t size, void* userdata);
+
+// Listens on `channel` for the rest of the session. Valid from FCSE_Load on, from any thread. False
+// for an empty channel or a null onMessage.
+typedef bool (*FCSE_ListenFn)(const char* channel, FCSE_MessageFn onMessage, void* userdata);
+
+// Hands `data` to every listener on `channel`, on this thread and in the order they listened, and
+// returns how many there were: 0 means nobody heard it. Valid from FCSE_Load on, from any thread, a
+// listener included.
+typedef uint32_t (*FCSE_SendFn)(const char* channel, const void* data, size_t size);
+
+// Values a plugin keeps on a game entity - the gun in the player's hands, a car, an NPC - under keys
+// of its own. They live in FCSE's entity component, CFCSEDataComponent, which the engine loads from
+// the entity's archetype data and saves with the entity, so they survive a save and reload. The
+// FCSE README shows how to author them in an entity library.
+//
+// `entity` is a CEntity*; EntityOf gives the entity of a component such as a CWeapon. Call from the
+// game thread, with an entity the engine handed you this frame. A key's CRC-32 is what is stored,
+// and all plugins share an entity's keys, so prefix yours: "MyMod.Kills". A Get fails when the key
+// is absent or holds another type. Set gives the entity the component if needed; a value set at
+// runtime overrides the data's and is saved, and Remove returns the key to the data's value.
+//
+// A value is saved only if its entity is: the player's weapons are, an untouched prop is not until
+// Persist asks the engine to keep it. Valid from FCSE_OnRegisterFunctions on; if FCSE could not
+// register its component on this build, every call fails and fcse.log says why.
+typedef struct FCSE_EntityDataAPI {
+    void* (*EntityOf)(void* component);
+    bool (*GetInt)(void* entity, const char* key, int32_t* value);
+    bool (*GetFloat)(void* entity, const char* key, float* value);
+    // Copies the string into `buffer`, cut to `capacity - 1` characters and always terminated.
+    bool (*GetString)(void* entity, const char* key, char* buffer, size_t capacity);
+    bool (*SetInt)(void* entity, const char* key, int32_t value);
+    bool (*SetFloat)(void* entity, const char* key, float value);
+    bool (*SetString)(void* entity, const char* key, const char* value);
+    bool (*Remove)(void* entity, const char* key);
+    bool (*Persist)(void* entity);
+} FCSE_EntityDataAPI;
+
 typedef struct FCSE_PluginAPI {
     uint32_t apiVersion; // Always FCSE_API_VERSION for this struct layout - compare before using
                          // any field below, in case a future loader version adds/reorders fields.
 
-#ifdef _WIN32
-    HMODULE duniaModule;
-#else
+    // Dunia.dll's HMODULE.
     void* duniaModule;
-#endif
     // Dunia.dll's load base and on-disk size. Still here, and still correct, but adding your own
     // hardcoded RVA to duniaBase is what makes a plugin work on one build and crash on the other -
     // and duniaSize is no longer the right version gate, because two files of different sizes can
@@ -313,6 +359,16 @@ typedef struct FCSE_PluginAPI {
 
     // Tier 2: valid to call from FCSE_Load (or later).
     FCSE_MidHookFn MidHook;
+
+    // See FCSE_EntityDataAPI above. Never NULL.
+    const FCSE_EntityDataAPI* EntityData;
+
+    // See FCSE_SetSettingFn above.
+    FCSE_SetSettingFn SetSetting;
+
+    // See FCSE_ListenFn and FCSE_SendFn above.
+    FCSE_ListenFn Listen;
+    FCSE_SendFn Send;
 } FCSE_PluginAPI;
 
 // Required export. Called once per plugin, right after FCSE.exe loads Dunia.dll and before any
@@ -371,7 +427,10 @@ typedef void (*FCSE_OnRegisterFunctionsFn)(const FCSE_PluginAPI* api);
 // swapped by accident.
 #ifdef __cplusplus
 
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 
 namespace FCSE {
 
@@ -398,7 +457,7 @@ struct Pattern {
     explicit constexpr Pattern(const char* p) : text(p) {}
 };
 
-// The API pointer every Relocation resolves through. Set it once, first thing in FCSE_Load.
+// The API pointer every Relocation and Logf goes through. Set it once, first thing in FCSE_Load.
 // Kept as a plain global rather than passed to each Relocation so that relocations can be declared
 // at namespace scope, which is where they read best.
 inline const FCSE_PluginAPI*& ApiPointer() {
@@ -406,9 +465,9 @@ inline const FCSE_PluginAPI*& ApiPointer() {
     return api;
 }
 
-// Call once from FCSE_Load before touching any Relocation. Returns false if this FCSE is older
-// than the address library (API v5), in which case nothing here can work and the plugin should
-// either fall back to duniaBase or refuse to load.
+// Call once from FCSE_Load before touching any Relocation or Logf. Returns false if this FCSE is
+// older than the address library (API v5), in which case nothing here can work, Logf included, and
+// the plugin should either fall back to duniaBase and Log or refuse to load.
 inline bool Bind(const FCSE_PluginAPI* api) {
     if (api == nullptr || api->apiVersion < 5 || api->ResolveFrom == nullptr ||
         api->FindPattern == nullptr) {
@@ -422,6 +481,60 @@ inline bool Bind(const FCSE_PluginAPI* api) {
 inline FCSE_GameBuild RunningBuild() {
     const FCSE_PluginAPI* api = ApiPointer();
     return api == nullptr ? FCSE_GAME_BUILD_UNKNOWN : api->gameBuild;
+}
+
+// Formats a line printf-style, a line longer than 1023 characters cut short to end in "...". Returns
+// its length, or -1 when the format fails.
+inline int FormatLine(char (&line)[1024], const char* format, va_list args) {
+    const int length = std::vsnprintf(line, sizeof(line), format, args);
+    if (length < 0) {
+        return -1;
+    }
+    if (static_cast<size_t>(length) >= sizeof(line)) {
+        std::memcpy(line + sizeof(line) - 4, "...", 4);
+        return static_cast<int>(sizeof(line)) - 1;
+    }
+    return length;
+}
+
+// Log, with the line formatted by FormatLine. Does nothing before Bind.
+inline void Logf(const char* format, ...) {
+    const FCSE_PluginAPI* api = ApiPointer();
+    if (api == nullptr) {
+        return;
+    }
+
+    char line[1024];
+    va_list args;
+    va_start(args, format);
+    const int length = FormatLine(line, format, args);
+    va_end(args);
+    if (length >= 0) {
+        api->Log(line);
+    }
+}
+
+// Send, with the line formatted by FormatLine and sent with its terminating NUL, and logged instead
+// when nobody heard it. Returns how many did; does nothing before Bind.
+inline uint32_t Sendf(const char* channel, const char* format, ...) {
+    const FCSE_PluginAPI* api = ApiPointer();
+    if (api == nullptr) {
+        return 0;
+    }
+
+    char line[1024];
+    va_list args;
+    va_start(args, format);
+    const int length = FormatLine(line, format, args);
+    va_end(args);
+    if (length < 0) {
+        return 0;
+    }
+    const uint32_t heard = api->Send(channel, line, static_cast<size_t>(length) + 1);
+    if (heard == 0) {
+        api->Log(line);
+    }
+    return heard;
 }
 
 // A lazily-resolved engine address, typed.
@@ -489,6 +602,51 @@ inline T* Data(Retail a) {
                           : reinterpret_cast<T*>(
                                 api->ResolveFrom(FCSE_GAME_BUILD_103_RETAIL, a.rva));
 }
+
+// C++14 and later: the loops below are constexpr.
+#if (defined(_MSVC_LANG) ? _MSVC_LANG : __cplusplus) >= 201402L
+
+// The hash the engine names things by - a CStringID, a magma::Id, an action-map signal, an entity
+// data key - which is standard CRC-32 of the name, case-sensitive. constexpr, so a name can be
+// hashed at compile time:
+//     constexpr uint32_t kToggle = FCSE::Crc32("toggle_flashlight");
+constexpr uint32_t Crc32(const char* text) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (; *text != '\0'; ++text) {
+        crc ^= static_cast<uint8_t>(*text);
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+// The same over raw bytes, such as shader bytecode or a texture's rows. Pass the previous result as
+// `crc` to continue a hash across pieces.
+inline uint32_t Crc32(const void* data, size_t size, uint32_t crc = 0) {
+    struct Table {
+        uint32_t entries[256];
+        Table() : entries() {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t value = i;
+                for (int bit = 0; bit < 8; ++bit) {
+                    value = (value >> 1) ^ (0xEDB88320u & (0u - (value & 1u)));
+                }
+                entries[i] = value;
+            }
+        }
+    };
+    static const Table table;
+
+    const uint8_t* bytes = static_cast<const uint8_t*>(data);
+    crc = ~crc;
+    for (size_t i = 0; i < size; ++i) {
+        crc = table.entries[(crc ^ bytes[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+#endif
 
 } // namespace FCSE
 

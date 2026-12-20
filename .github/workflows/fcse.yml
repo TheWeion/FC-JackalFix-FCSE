@@ -1,0 +1,119 @@
+name: FCSE Build
+
+on:
+  push:
+    branches-ignore:
+      - sync/upstream # built by sync-upstream.yml, which pushed it
+    paths-ignore:
+      - "**/*.md"
+      - "**/*.txt"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "**/*.txt"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Publish a release under this tag, e.g. V2-FCSE. Empty builds only."
+        type: string
+        default: ""
+      upstream_tag:
+        description: "Upstream release whose notes to quote, e.g. V2."
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      release_tag:
+        type: string
+        default: ""
+      upstream_tag:
+        type: string
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ inputs.ref || github.ref }}
+        submodules: recursive
+
+    - name: Generated FCSE code is current
+      run: python tools/fcse/generate.py --check
+
+    - name: Add msbuild to PATH
+      uses: microsoft/setup-msbuild@main
+
+    - name: Read release number
+      id: release
+      run: |
+        $match = Select-String -Path premake5.lua -Pattern 'local nRelease\s*=\s*(\d+)'
+        if (-not $match) { throw 'nRelease not found in premake5.lua' }
+        Add-Content -Path $env:GITHUB_OUTPUT -Value "number=$($match.Matches[0].Groups[1].Value)"
+        $fcse = (Get-Content external/fcse/fcse_api.h -TotalCount 1) -replace '.* at tag (fcse-[0-9.]+)\..*', '$1'
+        Add-Content -Path $env:GITHUB_OUTPUT -Value "fcse=$fcse"
+
+    # Both projects: the .asi too, so a break in the layering over upstream's premake shows here.
+    - name: Configure build
+      run: ./premake5 vs2026 --file=premake5-fcse.lua --with-version=${{ steps.release.outputs.number }}
+
+    - name: Build
+      run: msbuild -m build/FC2JackalFix.slnx /property:Configuration=Release /property:Platform=Win32
+
+    - name: Pack FCSE plugin
+      run: |
+        New-Item -ItemType Directory -Force pack/bin/plugins | Out-Null
+        Copy-Item bin/fcse/FC2JackalFix.dll pack/bin/plugins/
+        Copy-Item THIRD_PARTY.md pack/
+        7z a FC2JackalFix-FCSE.zip ./pack/*
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        archive: false
+        path: FC2JackalFix-FCSE.zip
+
+    - name: Release notes
+      if: inputs.release_tag != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $fcse = "${{ steps.release.outputs.fcse }}"
+        $notes = @(
+          "FC2 Jackal Fix V${{ steps.release.outputs.number }} built as a plugin for [FCSE](https://github.com/jbebe/farcry-sdk/tree/main/tools/FCSE).",
+          "",
+          "Requires **FCSE $($fcse -replace 'fcse-', '')** (or any release with the same plugin API). Extract the zip into the game folder, so ``FC2JackalFix.dll`` lands in ``bin\plugins\``, and start the game with ``FCSE.exe``. Do not install the ``.asi`` build alongside it. Settings are on FCSE's Mod Configuration Menu and in ``bin\fcse.ini``.",
+          "",
+          "Built from ${{ github.repository }}@$(git rev-parse --short HEAD)."
+        )
+        $upstream = "${{ inputs.upstream_tag }}"
+        if ($upstream) {
+          $body = gh release view $upstream -R TGP482/FC2-JackalFix --json body --jq .body
+          $notes += @("", "## Upstream release notes ($upstream)", "", $body)
+        }
+        $notes -join "`n" | Set-Content -Encoding utf8 release-fcse.md
+
+    - name: Upload Release
+      if: inputs.release_tag != ''
+      uses: ncipollo/release-action@main
+      with:
+        token: ${{ github.token }}
+        allowUpdates: false
+        commit: ${{ inputs.ref || github.sha }}
+        name: FC2JackalFix-FCSE V${{ steps.release.outputs.number }}
+        bodyFile: release-fcse.md
+        tag: ${{ inputs.release_tag }}
+        artifacts: FC2JackalFix-FCSE.zip
