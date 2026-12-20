@@ -324,7 +324,8 @@ def build_specs(prefs, reads, rows, choices, ini):
                 c_str(row["format"]), ", true" if r["optional_off"] else "")
         elif kind == "Range" and row["value"] == "VALUE_INT":
             need("int")
-            spec = "Slider(%s, %d, %d, %d%s)" % (name, int(float(dflt)), row["min"], row["max"], disabled)
+            spec = "IntSteps(%s, %d, %d, %d, %d, %s%s)" % (
+                name, int(float(dflt)), row["min"], row["max"], row["step"], c_str(row["format"]), disabled)
         elif kind is None and r["type"] == "string":
             spec = "Text(%s, %s%s)" % (name, c_str(dflt), disabled)
         elif kind is None and r["type"] == "int":

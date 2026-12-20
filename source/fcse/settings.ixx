@@ -94,7 +94,7 @@ enum PrefKind
     KIND_BOOL_FLOAT, // float, 0.0 or 1.0
     KIND_ENUM,       // int taken from Values
     KIND_STEPS,      // float, offered as a ladder of formatted steps
-    KIND_SLIDER,     // int between nMinimum and nMaximum
+    KIND_INT_STEPS,  // int, offered the same way
     KIND_TEXT,       // string
     KIND_TEXT_INT,   // int typed in, for the ranges too wide to pick from a list
 };
@@ -110,12 +110,11 @@ struct PrefSpec
     // ini is the only way to move it.
     bool        bDisabled    = false;
 
-    int         nDefault     = 0;       // KIND_BOOL, KIND_ENUM, KIND_SLIDER
-    float       fDefault     = 0.0f;    // KIND_BOOL_FLOAT, KIND_STEPS
+    int         nDefault     = 0;       // KIND_BOOL, KIND_ENUM
+    float       fDefault     = 0.0f;    // KIND_BOOL_FLOAT, KIND_STEPS, KIND_INT_STEPS
     const char* pDefaultText = nullptr; // KIND_TEXT, KIND_TEXT_INT
 
-    // KIND_STEPS ladder ends and stride, in the setting's own units times fScale. KIND_SLIDER
-    // bounds, in its own units.
+    // The ladder's ends and stride, in the setting's own units times fScale.
     int         nMinimum     = 0;
     int         nMaximum     = 0;
     int         nStep        = 1;
@@ -162,11 +161,13 @@ static constexpr PrefSpec Steps(const char* pName, float fDefault, int nMinimum,
              .pFormat = pFormat, .bOffFirst = bOffFirst };
 }
 
-static constexpr PrefSpec Slider(const char* pName, int nDefault, int nMinimum, int nMaximum,
-                                 bool bDisabled = false)
+// An int setting on the same ladder; pFormat takes an int, as the ASI menu's "%d" does.
+static constexpr PrefSpec IntSteps(const char* pName, int nDefault, int nMinimum, int nMaximum,
+                                   int nStep, const char* pFormat, bool bDisabled = false)
 {
-    return { .nKind = KIND_SLIDER, .pName = pName, .bDisabled = bDisabled, .nDefault = nDefault,
-             .nMinimum = nMinimum, .nMaximum = nMaximum };
+    return { .nKind = KIND_INT_STEPS, .pName = pName, .bDisabled = bDisabled,
+             .fDefault = static_cast<float>(nDefault), .nMinimum = nMinimum, .nMaximum = nMaximum,
+             .nStep = nStep, .pFormat = pFormat };
 }
 
 static constexpr PrefSpec Text(const char* pName, const char* pDefault, bool bDisabled = false)
@@ -228,7 +229,7 @@ static const PrefSpec PrefSpecs[]
     Boolean("Controller Aim Toggle", 1),
     Boolean("Controller Aim Assist", 1),
     Boolean("Custom Binds", 1),
-    Slider("Controller Vibration", 100, 0, 200),
+    IntSteps("Controller Vibration", 100, 0, 200, 10, "%d%%"),
     Boolean("Controller Prompts", 1),
     Boolean("High Precision Timer", 1),
     Boolean("Skip System Detection", 0),
@@ -266,7 +267,7 @@ static const PrefSpec PrefSpecs[]
     Boolean("Invincibility", 0, true),
     Boolean("Infinite Ammo", 0, true),
     Boolean("Unlock All Weapons", 0, true),
-    Slider("Diamonds", 0, 0, 999, true),
+    IntSteps("Diamonds", 0, 0, 999, 25, "%d", true),
     Boolean("Noclip", 0, true),
     Text("Noclip Key", "F1", true),
     Boolean("Freecam", 0, true),
@@ -300,13 +301,16 @@ static int32_t ParseInt(const char* pText, int32_t nFallback = 0)
 static std::string FormatStep(const PrefSpec& spec, float fValue)
 {
     char szText[64]{};
-    std::snprintf(szText, sizeof(szText), spec.pFormat, static_cast<double>(fValue));
+    if (spec.nKind == KIND_INT_STEPS)
+        std::snprintf(szText, sizeof(szText), spec.pFormat, static_cast<int>(fValue));
+    else
+        std::snprintf(szText, sizeof(szText), spec.pFormat, static_cast<double>(fValue));
     return szText;
 }
 
 // The ladder for one setting: the steps its range describes, plus the default wherever it falls
-// between two of them. Compared by label rather than by value, because the label is the identity
-// FCSE stores and two of them must never collide.
+// between two of them, marked "(Default)" as the ASI menu marks it. Compared by label rather than by
+// value, because the label is the identity FCSE stores and two of them must never collide.
 static void BuildLadder(Pref nPref)
 {
     const auto& spec = PrefSpecs[nPref];
@@ -354,6 +358,10 @@ static void BuildLadder(Pref nPref)
         if (ladder.Text[i] == szDefault)
             ladder.nDefault = static_cast<uint32_t>(i);
     }
+
+    // Last, so the label stays put: every pointer taken above points into this string.
+    ladder.Text[ladder.nDefault] += " (Default)";
+    ladder.Labels[ladder.nDefault] = ladder.Text[ladder.nDefault].c_str();
 }
 
 using PrefValue = std::variant<int32_t, float, std::string>;
@@ -410,8 +418,9 @@ static void StorePref(Pref nPref, const FCSE_SettingValue& value)
             mPrefs[nPref] = Ladders[nPref].Values[value.asChoice];
         break;
 
-    case KIND_SLIDER:
-        mPrefs[nPref] = value.asSlider;
+    case KIND_INT_STEPS:
+        if (value.asChoice < Ladders[nPref].Values.size())
+            mPrefs[nPref] = static_cast<int32_t>(Ladders[nPref].Values[value.asChoice]);
         break;
 
     case KIND_TEXT:
@@ -453,6 +462,10 @@ static void SeedDefault(Pref nPref)
     case KIND_BOOL_FLOAT:
     case KIND_STEPS:
         mPrefs[nPref] = spec.fDefault;
+        break;
+
+    case KIND_INT_STEPS:
+        mPrefs[nPref] = static_cast<int32_t>(spec.fDefault);
         break;
 
     case KIND_TEXT:
@@ -508,17 +521,11 @@ static FCSE_Setting DescribeSetting(Pref nPref)
     }
 
     case KIND_STEPS:
+    case KIND_INT_STEPS:
         setting.defaultValue.type = FCSE_SettingType_Choice;
         setting.defaultValue.asNumber = static_cast<int32_t>(Ladders[nPref].nDefault);
         setting.choices = Ladders[nPref].Labels.data();
         setting.choiceCount = static_cast<uint32_t>(Ladders[nPref].Labels.size());
-        break;
-
-    case KIND_SLIDER:
-        setting.defaultValue.type = FCSE_SettingType_Slider;
-        setting.defaultValue.asNumber = spec.nDefault;
-        setting.minValue = spec.nMinimum;
-        setting.maxValue = spec.nMaximum;
         break;
 
     case KIND_TEXT:
@@ -549,7 +556,7 @@ export void RegisterJackalFixSettings()
         if (PrefSpecs[i].nKind == KIND_NONE)
             continue;
 
-        if (PrefSpecs[i].nKind == KIND_STEPS)
+        if (PrefSpecs[i].nKind == KIND_STEPS || PrefSpecs[i].nKind == KIND_INT_STEPS)
             BuildLadder(nPref);
 
         Settings.push_back(DescribeSetting(nPref));
