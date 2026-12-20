@@ -18,6 +18,7 @@ project "FC2JackalFix"
 project "FC2JackalFix-FCSE"
    targetname "FC2JackalFix"
    targetextension ".dll"
+   defines { "FCSE_BUILD" }
 
    -- The shims stand in for injector, safetyhook and IniReader under the names common.hxx includes,
    -- so no feature module changes to reach FCSE instead.

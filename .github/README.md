@@ -37,8 +37,12 @@ release says which FCSE release that is.
 
 `.github/workflows/sync-upstream.yml` runs every hour and does the following:
 
-1. Merges upstream `main`. Upstream files are never edited here: the FCSE build is layered on
-   through `premake5-fcse.lua`, `source/fcse/` and `external/fcse/`.
+1. Merges upstream `main`. The FCSE build is layered on through `premake5-fcse.lua`,
+   `source/fcse/` and `external/fcse/`. The only upstream code it touches is two `#ifdef FCSE_BUILD`
+   blocks, in `custombinds.ixx` and `debug.ixx`.
+   Those blocks hook the input signal dispatcher at its first instruction, where FCSE lets several
+   hooks share an address. That leaves alone the bytes other mods search for, such as Inventory
+   Overhaul and Flashlight.
 2. Vendors `fcse_api.h` from the newest `fcse-*` release (`tools/fcse/update_fcse_api.sh`).
 3. Regenerates the FCSE settings table and module list from upstream's `settings.ixx`,
    `jackalfixmenu.ixx`, `FC2JackalFix.ini` and `dllmain.cpp` (`tools/fcse/generate.py`).

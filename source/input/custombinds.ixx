@@ -10,6 +10,9 @@ export module custombinds;
 
 import common;
 import dunia;
+#ifdef FCSE_BUILD
+import signaldispatch;
+#endif
 import settings;
 import inputdevice;
 
@@ -386,7 +389,13 @@ private:
     // hooks cannot land on the same bytes. Nothing is pushed yet, so ESP+4 is the signal id.
     static void InstallSignals()
     {
+#ifdef FCSE_BUILD
+        // Under FCSE: the entry, where FCSE stacks hooks, so the bytes from +5 that other plugins
+        // scan for stay stock. At entry ESP+4 is the signal id too.
+        auto* pDispatch = dunia_signal_dispatch();
+#else
         auto* pDispatch = dunia_find("83 EC 50 A8 01 53 55 56 57 8B F9");
+#endif
         if (pDispatch == nullptr)
             return;
 

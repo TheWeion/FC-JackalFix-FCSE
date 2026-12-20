@@ -13,6 +13,9 @@ export module debug;
 
 import common;
 import dunia;
+#ifdef FCSE_BUILD
+import signaldispatch;
+#endif
 import settings;
 import inputdevice;
 
@@ -1687,9 +1690,14 @@ static void FindCameraFunctions()
 static void InstallCameraModeHooks()
 {
     // The signal dispatcher; opens with a five byte MOV EAX,[imm32], nothing to relocate.
+#ifdef FCSE_BUILD
+    if (auto* pGameSignal = dunia_signal_dispatch())
+        GameSignalHook = safetyhook::create_inline(pGameSignal, GameSignal);
+#else
     auto gameSignalPattern = dunia_pattern("A1 ? ? ? ? 83 EC 50 A8 01 53 55 56 57 8B F9");
     if (!gameSignalPattern.empty())
         GameSignalHook = safetyhook::create_inline(gameSignalPattern.get_first(), GameSignal);
+#endif
 
     // CCameraFreeComponent::Update.
     auto freeCameraPattern = dunia_pattern("83 EC 28 53 55 56 57 8B 3D ? ? ? ? 8B F1 8D 44 24 14 8D 4E FC 50");
