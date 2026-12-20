@@ -101,7 +101,8 @@ jobs:
         )
         $upstream = "${{ inputs.upstream_tag }}"
         if ($upstream) {
-          $body = gh release view $upstream -R TGP482/FC2-JackalFix --json body --jq .body
+          # PowerShell captures the output as one array item per line: joined, or the notes read System.Object[].
+          $body = (gh release view $upstream -R TGP482/FC2-JackalFix --json body --jq .body) -join "`n"
           $notes += @("", "## Upstream release notes ($upstream)", "", $body)
         }
         $notes -join "`n" | Set-Content -Encoding utf8 release-fcse.md
