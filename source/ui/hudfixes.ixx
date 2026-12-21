@@ -10,6 +10,9 @@ import common;
 import dunia;
 import internalres;
 import settings;
+#ifdef FCSE_BUILD
+import inventoryoverhaul;
+#endif
 
 // Layout
 
@@ -543,6 +546,15 @@ static void ApplyCanvas(SafetyHookContext& regs)
     bOverlayPage = bPageCorrected && !bGameplayHudPage && IsKnownPackage(pPackage, pOverlayPackages, nOverlayPackages);
     bConsoleStripPage = false;
     LastCornerElement.bKnown = false;
+
+#ifdef FCSE_BUILD
+    // Inventory Overhaul's notebook pages are on the HUD page, laid out for the stock canvas.
+    if (bGameplayHudPage && InventoryOverhaulNotebookShown())
+    {
+        bPageCorrected = false;
+        bGameplayHudPage = false;
+    }
+#endif
 
     if (!bPageCorrected)
         return;
