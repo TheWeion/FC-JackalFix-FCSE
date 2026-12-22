@@ -9,6 +9,7 @@ module;
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <d3d9.h>
 #include <d3d10.h>
@@ -28,8 +29,8 @@ import debug;
 
 // One frame, frame end to frame end: a line per draw, clear and copy in frame.txt with the code that
 // made it, each render target saved as the frame moves off it, the finished backbuffer last. Shaders
-// are named by a hash of their code, the same in every capture. state.dmp holds the threads and
-// memory the frame ended with.
+// are named by a hash of their code, the same in every capture. Textures the draws sample are saved
+// as DDS. state.dmp holds the threads and memory the frame ended with.
 
 template<typename T>
 static void SafeRelease(T*& ptr)
@@ -44,6 +45,7 @@ static FILE* pLog = nullptr;
 static std::filesystem::path CaptureDir;
 static uint32_t nIndex = 0;
 static std::unordered_map<void*, uint64_t> ShaderHashes; // of the shaders this capture saved
+static std::unordered_set<void*> SeenTextures;
 
 // Larger side kept at or under this; a 12288 wide shadow atlas is 200 MB as a bitmap.
 static constexpr uint32_t nMaxSavedSide = 4096;
@@ -322,6 +324,7 @@ static void Start()
     pLog = _wfopen((CaptureDir / "frame.txt").c_str(), L"w");
     nIndex = 0;
     ShaderHashes.clear();
+    SeenTextures.clear();
 }
 
 static void Stop()
@@ -531,6 +534,101 @@ static uint64_t SaveShader(const char* szKind, const std::vector<uint8_t>& vCode
     return nHash;
 }
 
+// Textures
+
+static bool IsBlockCompressed(DXGI_FORMAT eFormat)
+{
+    return eFormat >= DXGI_FORMAT_BC1_TYPELESS && eFormat <= DXGI_FORMAT_BC5_SNORM;
+}
+
+// Bytes in a texel, or in a 4x4 block. Zero for formats that are not saved.
+static uint32_t TexelBytes(DXGI_FORMAT eFormat)
+{
+    switch (eFormat)
+    {
+    case DXGI_FORMAT_UNKNOWN:
+        return 0;
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+        return 8;
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+        return 16;
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+        return 2;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+        return 4;
+    default:
+        break;
+    }
+
+    // The other formats are numbered from largest to smallest.
+    if (eFormat <= DXGI_FORMAT_R32G32B32A32_SINT)
+        return 16;
+    if (eFormat <= DXGI_FORMAT_R32G32B32_SINT)
+        return 12;
+    if (eFormat <= DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        return 8;
+    if (eFormat <= DXGI_FORMAT_X24_TYPELESS_G8_UINT)
+        return 4;
+    if (eFormat <= DXGI_FORMAT_R16_SINT)
+        return 2;
+    return eFormat <= DXGI_FORMAT_A8_UNORM ? 1 : 0;
+}
+
+// The top level as a DDS named by the address frame.txt gives. False when it is not written.
+static bool SaveTexture(void* pTexture, DXGI_FORMAT eFormat, const uint8_t* pBits, uint32_t nPitch, uint32_t w,
+                        uint32_t h)
+{
+    const uint32_t nBytes = TexelBytes(eFormat);
+    if (nBytes == 0)
+        return false;
+
+    const uint32_t nSide = IsBlockCompressed(eFormat) ? 4 : 1;
+    const uint32_t nRowBytes = (w + nSide - 1) / nSide * nBytes;
+    const uint32_t nRows = (h + nSide - 1) / nSide;
+
+    uint32_t header[37]{};
+    header[0] = 0x20534444; // "DDS "
+    header[1] = 124; // header size
+    header[2] = 0x1007; // caps, height, width and pixel format are set
+    header[3] = h;
+    header[4] = w;
+    header[19] = 32; // pixel format size
+    header[20] = 4; // pixel format is a FourCC
+    header[21] = 0x30315844; // "DX10"
+    header[27] = 0x1000; // caps, a texture
+    header[32] = eFormat;
+    header[33] = D3D10_RESOURCE_DIMENSION_TEXTURE2D;
+    header[35] = 1; // array size
+
+    std::error_code ec;
+    const auto folder = CaptureDir / "textures";
+    std::filesystem::create_directories(folder, ec);
+
+    char szName[24];
+    snprintf(szName, sizeof(szName), "%p.dds", pTexture);
+    FILE* f = _wfopen((folder / szName).c_str(), L"wb");
+    if (!f)
+        return false;
+
+    fwrite(header, sizeof(header), 1, f);
+    for (uint32_t y = 0; y < nRows; y++)
+        fwrite(pBits + static_cast<size_t>(y) * nPitch, 1, nRowBytes, f);
+    fclose(f);
+    return true;
+}
+
 // Direct3D 9
 
 namespace dx9
@@ -653,6 +751,86 @@ static uint64_t ShaderHash(const char* szKind, Shader* pShader)
     return entry->second;
 }
 
+static DXGI_FORMAT TextureFormat(D3DFORMAT eFormat)
+{
+    switch (static_cast<DWORD>(eFormat))
+    {
+    case D3DFMT_DXT1: return DXGI_FORMAT_BC1_UNORM;
+    case D3DFMT_DXT2:
+    case D3DFMT_DXT3: return DXGI_FORMAT_BC2_UNORM;
+    case D3DFMT_DXT4:
+    case D3DFMT_DXT5: return DXGI_FORMAT_BC3_UNORM;
+    case MAKEFOURCC('A', 'T', 'I', '1'): return DXGI_FORMAT_BC4_UNORM;
+    case MAKEFOURCC('A', 'T', 'I', '2'): return DXGI_FORMAT_BC5_UNORM;
+    case D3DFMT_A8R8G8B8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case D3DFMT_X8R8G8B8: return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case D3DFMT_A8B8G8R8:
+    case D3DFMT_X8B8G8R8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case D3DFMT_Q8W8V8U8: return DXGI_FORMAT_R8G8B8A8_SNORM;
+    case D3DFMT_R5G6B5: return DXGI_FORMAT_B5G6R5_UNORM;
+    case D3DFMT_X1R5G5B5:
+    case D3DFMT_A1R5G5B5: return DXGI_FORMAT_B5G5R5A1_UNORM;
+    case D3DFMT_A4R4G4B4: return DXGI_FORMAT_B4G4R4A4_UNORM;
+    case D3DFMT_L8: return DXGI_FORMAT_R8_UNORM;
+    case D3DFMT_A8: return DXGI_FORMAT_A8_UNORM;
+    case D3DFMT_A8L8: return DXGI_FORMAT_R8G8_UNORM;
+    case D3DFMT_V8U8: return DXGI_FORMAT_R8G8_SNORM;
+    case D3DFMT_L16: return DXGI_FORMAT_R16_UNORM;
+    case D3DFMT_G16R16: return DXGI_FORMAT_R16G16_UNORM;
+    case D3DFMT_A2B10G10R10: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case D3DFMT_A16B16G16R16: return DXGI_FORMAT_R16G16B16A16_UNORM;
+    case D3DFMT_R16F: return DXGI_FORMAT_R16_FLOAT;
+    case D3DFMT_G16R16F: return DXGI_FORMAT_R16G16_FLOAT;
+    case D3DFMT_A16B16G16R16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case D3DFMT_R32F: return DXGI_FORMAT_R32_FLOAT;
+    case D3DFMT_A32B32G32R32F: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// A texture the first time a capture samples it, a cube map by its first face. Targets are saved on
+// their own, under the surface address given here.
+static void LogTexture(IDirect3DBaseTexture9* pTexture)
+{
+    if (!pTexture || !SeenTextures.insert(pTexture).second)
+        return;
+
+    IDirect3DSurface9* pSurface = nullptr;
+    if (pTexture->GetType() == D3DRTYPE_TEXTURE)
+        static_cast<IDirect3DTexture9*>(pTexture)->GetSurfaceLevel(0, &pSurface);
+    else if (pTexture->GetType() == D3DRTYPE_CUBETEXTURE)
+        static_cast<IDirect3DCubeTexture9*>(pTexture)->GetCubeMapSurface(D3DCUBEMAP_FACE_POSITIVE_X, 0, &pSurface);
+
+    if (!pSurface)
+    {
+        fprintf(pLog, "     texture %p not saved, a volume\n", static_cast<void*>(pTexture));
+        return;
+    }
+
+    D3DSURFACE_DESC desc{};
+    pSurface->GetDesc(&desc);
+    fprintf(pLog, "     texture %p %ux%u fmt %u", static_cast<void*>(pTexture), desc.Width, desc.Height, desc.Format);
+
+    // Dunia keeps its own textures in the managed pool, which can be locked. A default one cannot.
+    D3DLOCKED_RECT locked{};
+    if (desc.Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL))
+    {
+        fprintf(pLog, " target %p\n", static_cast<void*>(pSurface));
+    }
+    else if (SUCCEEDED(pSurface->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
+    {
+        const bool bSaved = SaveTexture(pTexture, TextureFormat(desc.Format), static_cast<const uint8_t*>(locked.pBits),
+                                        locked.Pitch, desc.Width, desc.Height);
+        pSurface->UnlockRect();
+        fputs(bSaved ? "\n" : " not saved\n", pLog);
+    }
+    else
+    {
+        fprintf(pLog, " not saved, pool %u\n", desc.Pool);
+    }
+    pSurface->Release();
+}
+
 static void LogDraw(IDirect3DDevice9* pDevice, const char* szKind, uint32_t nPrim, uint32_t nCount)
 {
     IDirect3DSurface9* pTarget = nullptr;
@@ -675,16 +853,29 @@ static void LogDraw(IDirect3DDevice9* pDevice, const char* szKind, uint32_t nPri
     fprintf(pLog, " vs %p %016llx ps %p %016llx", static_cast<void*>(pVertex), ShaderHash("vs", pVertex),
             static_cast<void*>(pPixel), ShaderHash("ps", pPixel));
 
-    for (DWORD i = 0; i < 8; i++)
+    static constexpr DWORD nPixelSamplers = 16;
+    static constexpr DWORD nVertexSamplers = 4;
+    IDirect3DBaseTexture9* pTextures[nPixelSamplers + nVertexSamplers]{};
+    for (DWORD i = 0; i < nPixelSamplers; i++)
     {
-        IDirect3DBaseTexture9* pTexture = nullptr;
-        pDevice->GetTexture(i, &pTexture);
+        pDevice->GetTexture(i, &pTextures[i]);
+        if (pTextures[i])
+            fprintf(pLog, " t%lu %p", i, static_cast<void*>(pTextures[i]));
+    }
+    for (DWORD i = 0; i < nVertexSamplers; i++)
+    {
+        auto*& pTexture = pTextures[nPixelSamplers + i];
+        pDevice->GetTexture(D3DVERTEXTEXTURESAMPLER0 + i, &pTexture);
         if (pTexture)
-            fprintf(pLog, " t%lu %p", i, static_cast<void*>(pTexture));
-        SafeRelease(pTexture);
+            fprintf(pLog, " vt%lu %p", i, static_cast<void*>(pTexture));
     }
     LogCallers();
 
+    for (auto*& pTexture : pTextures)
+    {
+        LogTexture(pTexture);
+        SafeRelease(pTexture);
+    }
     SafeRelease(pPixel);
     SafeRelease(pVertex);
     SafeRelease(pDepth);
@@ -946,6 +1137,24 @@ static DXGI_FORMAT TypedOf(DXGI_FORMAT eFormat)
     }
 }
 
+// The top level of the first slice, where the cpu can read it.
+static ID3D10Texture2D* StagingCopy(ID3D10Device* pDevice, ID3D10Texture2D* pSource)
+{
+    D3D10_TEXTURE2D_DESC desc{};
+    pSource->GetDesc(&desc);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Usage = D3D10_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+
+    ID3D10Texture2D* pStaging = nullptr;
+    if (SUCCEEDED(pDevice->CreateTexture2D(&desc, nullptr, &pStaging)))
+        pDevice->CopySubresourceRegion(pStaging, 0, 0, 0, 0, pSource, 0, nullptr);
+    return pStaging;
+}
+
 static void SaveResource(ID3D10Device* pDevice, ID3D10Resource* pResource, const char* szName)
 {
     ID3D10Texture2D* pTexture = nullptr;
@@ -963,18 +1172,16 @@ static void SaveResource(ID3D10Device* pDevice, ID3D10Resource* pResource, const
         return;
     }
 
-    D3D10_TEXTURE2D_DESC copy = desc;
-    copy.MipLevels = 1;
-    copy.ArraySize = 1;
-    copy.SampleDesc = { 1, 0 };
-    copy.MiscFlags = 0;
-
     // Single sample first, then a staging copy to map.
     ID3D10Texture2D* pResolved = nullptr;
     ID3D10Texture2D* pSource = pTexture;
     if (desc.SampleDesc.Count > 1)
     {
-        D3D10_TEXTURE2D_DESC resolved = copy;
+        D3D10_TEXTURE2D_DESC resolved = desc;
+        resolved.MipLevels = 1;
+        resolved.ArraySize = 1;
+        resolved.SampleDesc = { 1, 0 };
+        resolved.MiscFlags = 0;
         resolved.Format = TypedOf(desc.Format);
         resolved.Usage = D3D10_USAGE_DEFAULT;
         resolved.BindFlags = 0;
@@ -986,25 +1193,16 @@ static void SaveResource(ID3D10Device* pDevice, ID3D10Resource* pResource, const
         }
         pDevice->ResolveSubresource(pResolved, 0, pTexture, 0, resolved.Format);
         pSource = pResolved;
-        copy.Format = resolved.Format;
     }
 
-    copy.Usage = D3D10_USAGE_STAGING;
-    copy.BindFlags = 0;
-    copy.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
-
-    ID3D10Texture2D* pStaging = nullptr;
+    ID3D10Texture2D* pStaging = StagingCopy(pDevice, pSource);
     D3D10_MAPPED_TEXTURE2D mapped{};
-    if (SUCCEEDED(pDevice->CreateTexture2D(&copy, nullptr, &pStaging)))
+    if (pStaging && SUCCEEDED(pStaging->Map(0, D3D10_MAP_READ, 0, &mapped)))
     {
-        pDevice->CopySubresourceRegion(pStaging, 0, 0, 0, 0, pSource, 0, nullptr);
-        if (SUCCEEDED(pStaging->Map(0, D3D10_MAP_READ, 0, &mapped)))
-        {
-            const auto* pBits = static_cast<const uint8_t*>(mapped.pData);
-            WriteBmp(szName, eLayout, pBits, mapped.RowPitch, desc.Width, desc.Height);
-            LogNotFinite(eLayout, pBits, mapped.RowPitch, desc.Width, desc.Height);
-            pStaging->Unmap(0);
-        }
+        const auto* pBits = static_cast<const uint8_t*>(mapped.pData);
+        WriteBmp(szName, eLayout, pBits, mapped.RowPitch, desc.Width, desc.Height);
+        LogNotFinite(eLayout, pBits, mapped.RowPitch, desc.Width, desc.Height);
+        pStaging->Unmap(0);
     }
 
     SafeRelease(pStaging);
@@ -1204,6 +1402,52 @@ static uint64_t ShaderHash(const char* szKind, void* pShader)
     return entry->second;
 }
 
+// A texture the first time a capture samples it. Targets are saved on their own.
+static void LogTexture(ID3D10Device* pDevice, ID3D10ShaderResourceView* pView)
+{
+    ID3D10Resource* pResource = nullptr;
+    pView->GetResource(&pResource);
+    pResource->Release(); // the view keeps it
+    if (!SeenTextures.insert(pResource).second)
+        return;
+
+    fprintf(pLog, "     texture %p", static_cast<void*>(pResource));
+    ID3D10Texture2D* pTexture = nullptr;
+    if (FAILED(pResource->QueryInterface(__uuidof(ID3D10Texture2D), reinterpret_cast<void**>(&pTexture))))
+    {
+        fprintf(pLog, " not saved, not 2D\n");
+        return;
+    }
+
+    // The texture itself may be typeless, the view is not.
+    D3D10_SHADER_RESOURCE_VIEW_DESC view{};
+    D3D10_TEXTURE2D_DESC desc{};
+    pView->GetDesc(&view);
+    pTexture->GetDesc(&desc);
+    fprintf(pLog, " %ux%u fmt %u", desc.Width, desc.Height, view.Format);
+
+    if (desc.BindFlags & (D3D10_BIND_RENDER_TARGET | D3D10_BIND_DEPTH_STENCIL))
+    {
+        fprintf(pLog, " target\n");
+        pTexture->Release();
+        return;
+    }
+
+    bool bSaved = false;
+    ID3D10Texture2D* pStaging = StagingCopy(pDevice, pTexture);
+    D3D10_MAPPED_TEXTURE2D mapped{};
+    if (pStaging && SUCCEEDED(pStaging->Map(0, D3D10_MAP_READ, 0, &mapped)))
+    {
+        bSaved = SaveTexture(pResource, view.Format, static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch,
+                             desc.Width, desc.Height);
+        pStaging->Unmap(0);
+    }
+    fputs(bSaved ? "\n" : " not saved\n", pLog);
+
+    SafeRelease(pStaging);
+    pTexture->Release();
+}
+
 static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, uint32_t nInstances)
 {
     ID3D10RenderTargetView* pTargetView = nullptr;
@@ -1228,17 +1472,18 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     fprintf(pLog, " vs %p %016llx ps %p %016llx", static_cast<void*>(pVertex), ShaderHash("vs", pVertex),
             static_cast<void*>(pPixel), ShaderHash("ps", pPixel));
 
-    ID3D10ShaderResourceView* pViews[8]{};
-    pDevice->PSGetShaderResources(0, 8, pViews);
-    for (UINT i = 0; i < 8; i++)
+    static constexpr UINT nSlots = 16;
+    ID3D10ShaderResourceView* pViews[nSlots * 2]{}; // pixel shader's, then vertex shader's
+    pDevice->PSGetShaderResources(0, nSlots, pViews);
+    pDevice->VSGetShaderResources(0, nSlots, pViews + nSlots);
+    for (UINT i = 0; i < nSlots * 2; i++)
     {
         ID3D10Resource* pResource = nullptr;
         if (pViews[i])
             pViews[i]->GetResource(&pResource);
         if (pResource)
-            fprintf(pLog, " t%u %p", i, static_cast<void*>(pResource));
+            fprintf(pLog, " %s%u %p", i < nSlots ? "t" : "vt", i % nSlots, static_cast<void*>(pResource));
         SafeRelease(pResource);
-        SafeRelease(pViews[i]);
     }
     LogOutputStates(pDevice, pTarget);
     LogPixelConstants(pDevice);
@@ -1246,6 +1491,12 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     LogSliceConstants(pDevice);
     LogCallers();
 
+    for (auto*& pView : pViews)
+    {
+        if (pView)
+            LogTexture(pDevice, pView);
+        SafeRelease(pView);
+    }
     SafeRelease(pTarget);
     SafeRelease(pPixel);
     SafeRelease(pVertex);
