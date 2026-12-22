@@ -7,6 +7,7 @@ module;
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,8 +30,9 @@ import debug;
 
 // One frame, frame end to frame end: a line per draw, clear and copy in frame.txt with the code that
 // made it, each render target saved as the frame moves off it, the finished backbuffer last. Shaders
-// are named by a hash of their code, the same in every capture. Textures the draws sample are saved
-// as DDS. state.dmp holds the threads and memory the frame ended with.
+// are named by a hash of their code, the same in every capture. Textures the draws sample and
+// depth are saved as DDS, the vertices and indices the draws read in buffers.bin. state.dmp holds the
+// threads and memory the frame ended with.
 
 template<typename T>
 static void SafeRelease(T*& ptr)
@@ -42,10 +44,11 @@ static int nCaptureKey = 0;
 static std::atomic<bool> bWanted = false; // stays set while no frame ends
 
 static FILE* pLog = nullptr;
+static FILE* pBuffers = nullptr;
 static std::filesystem::path CaptureDir;
 static uint32_t nIndex = 0;
 static std::unordered_map<void*, uint64_t> ShaderHashes; // of the shaders this capture saved
-static std::unordered_set<void*> SeenTextures;
+static std::unordered_set<void*> SeenObjects; // textures and vertex declarations already described
 
 // Larger side kept at or under this; a 12288 wide shadow atlas is 200 MB as a bitmap.
 static constexpr uint32_t nMaxSavedSide = 4096;
@@ -322,16 +325,20 @@ static void Start()
 {
     CaptureDir = MakeFolder("");
     pLog = _wfopen((CaptureDir / "frame.txt").c_str(), L"w");
+    pBuffers = _wfopen((CaptureDir / "buffers.bin").c_str(), L"wb");
     nIndex = 0;
     ShaderHashes.clear();
-    SeenTextures.clear();
+    SeenObjects.clear();
 }
 
 static void Stop()
 {
     if (pLog)
         fclose(pLog);
+    if (pBuffers)
+        fclose(pBuffers);
     pLog = nullptr;
+    pBuffers = nullptr;
 }
 
 // Every thread's stack and all memory the game can write, opens in WinDbg and Visual Studio.
@@ -586,16 +593,20 @@ static uint32_t TexelBytes(DXGI_FORMAT eFormat)
     return eFormat <= DXGI_FORMAT_A8_UNORM ? 1 : 0;
 }
 
-// The top level as a DDS named by the address frame.txt gives. False when it is not written.
-static bool SaveTexture(void* pTexture, DXGI_FORMAT eFormat, const uint8_t* pBits, uint32_t nPitch, uint32_t w,
-                        uint32_t h)
+// One level, point sampled when a side is over the cap. False when it is not written.
+static bool SaveDds(const std::filesystem::path& path, DXGI_FORMAT eFormat, const uint8_t* pBits, uint32_t nPitch,
+                    uint32_t w, uint32_t h)
 {
     const uint32_t nBytes = TexelBytes(eFormat);
     if (nBytes == 0)
         return false;
 
-    const uint32_t nSide = IsBlockCompressed(eFormat) ? 4 : 1;
-    const uint32_t nRowBytes = (w + nSide - 1) / nSide * nBytes;
+    const bool bBlocks = IsBlockCompressed(eFormat);
+    const uint32_t nSide = bBlocks ? 4 : 1;
+    const uint32_t nStep = bBlocks ? 1 : ((std::max)(w, h) + nMaxSavedSide - 1) / nMaxSavedSide;
+    w /= nStep;
+    h /= nStep;
+    const uint32_t nColumns = (w + nSide - 1) / nSide;
     const uint32_t nRows = (h + nSide - 1) / nSide;
 
     uint32_t header[37]{};
@@ -612,21 +623,73 @@ static bool SaveTexture(void* pTexture, DXGI_FORMAT eFormat, const uint8_t* pBit
     header[33] = D3D10_RESOURCE_DIMENSION_TEXTURE2D;
     header[35] = 1; // array size
 
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f)
+        return false;
+
+    fwrite(header, sizeof(header), 1, f);
+    std::vector<uint8_t> vRow(static_cast<size_t>(nColumns) * nBytes);
+    for (uint32_t y = 0; y < nRows; y++)
+    {
+        const auto* pRow = pBits + static_cast<size_t>(y) * nStep * nPitch;
+        for (uint32_t x = 0; x < nColumns; x++)
+            std::memcpy(&vRow[static_cast<size_t>(x) * nBytes], pRow + static_cast<size_t>(x) * nStep * nBytes, nBytes);
+        fwrite(vRow.data(), 1, vRow.size(), f);
+    }
+    fclose(f);
+    return true;
+}
+
+// Named by the address frame.txt gives.
+static bool SaveTexture(void* pTexture, DXGI_FORMAT eFormat, const uint8_t* pBits, uint32_t nPitch, uint32_t w,
+                        uint32_t h)
+{
     std::error_code ec;
     const auto folder = CaptureDir / "textures";
     std::filesystem::create_directories(folder, ec);
 
     char szName[24];
     snprintf(szName, sizeof(szName), "%p.dds", pTexture);
-    FILE* f = _wfopen((folder / szName).c_str(), L"wb");
-    if (!f)
-        return false;
+    return SaveDds(folder / szName, eFormat, pBits, nPitch, w, h);
+}
 
-    fwrite(header, sizeof(header), 1, f);
-    for (uint32_t y = 0; y < nRows; y++)
-        fwrite(pBits + static_cast<size_t>(y) * nPitch, 1, nRowBytes, f);
-    fclose(f);
-    return true;
+// Buffers
+
+// Ends a buffer's line with where its bytes went.
+static void AppendBytes(const void* pData, size_t nSize)
+{
+    if (!pBuffers || nSize == 0)
+    {
+        fputs(" not saved\n", pLog);
+        return;
+    }
+
+    fprintf(pLog, ", %zu bytes at %lld in buffers.bin\n", nSize, static_cast<long long>(_ftelli64(pBuffers)));
+    fwrite(pData, 1, nSize, pBuffers);
+}
+
+struct IndexRange
+{
+    uint32_t nMin = UINT32_MAX;
+    uint32_t nMax = 0;
+};
+
+// The vertices a list of indices reaches, strip cuts left out.
+static IndexRange RangeOf(const std::vector<uint8_t>& vIndices, uint32_t nIndexSize)
+{
+    const uint32_t nCut = nIndexSize == 2 ? 0xFFFF : UINT32_MAX;
+    IndexRange range;
+    for (size_t i = 0; i + nIndexSize <= vIndices.size(); i += nIndexSize)
+    {
+        uint32_t n = 0;
+        std::memcpy(&n, &vIndices[i], nIndexSize);
+        if (n == nCut)
+            continue;
+
+        range.nMin = (std::min)(range.nMin, n);
+        range.nMax = (std::max)(range.nMax, n);
+    }
+    return range;
 }
 
 // Direct3D 9
@@ -792,7 +855,7 @@ static DXGI_FORMAT TextureFormat(D3DFORMAT eFormat)
 // their own, under the surface address given here.
 static void LogTexture(IDirect3DBaseTexture9* pTexture)
 {
-    if (!pTexture || !SeenTextures.insert(pTexture).second)
+    if (!pTexture || !SeenObjects.insert(pTexture).second)
         return;
 
     IDirect3DSurface9* pSurface = nullptr;
@@ -853,6 +916,11 @@ static void LogDraw(IDirect3DDevice9* pDevice, const char* szKind, uint32_t nPri
     fprintf(pLog, " vs %p %016llx ps %p %016llx", static_cast<void*>(pVertex), ShaderHash("vs", pVertex),
             static_cast<void*>(pPixel), ShaderHash("ps", pPixel));
 
+    D3DVIEWPORT9 viewport{};
+    pDevice->GetViewport(&viewport);
+    fprintf(pLog, " viewport %lu %lu %lu %lu z %g %g", viewport.X, viewport.Y, viewport.Width, viewport.Height,
+            viewport.MinZ, viewport.MaxZ);
+
     static constexpr DWORD nPixelSamplers = 16;
     static constexpr DWORD nVertexSamplers = 4;
     IDirect3DBaseTexture9* pTextures[nPixelSamplers + nVertexSamplers]{};
@@ -882,6 +950,166 @@ static void LogDraw(IDirect3DDevice9* pDevice, const char* szKind, uint32_t nPri
     SafeRelease(pTarget);
 }
 
+// What a draw reads. The user pointers are set only by the UP draws, the indices only by indexed ones.
+struct DrawRange
+{
+    INT nFirstVertex;
+    UINT nVertices;
+    UINT nFirstIndex;
+    UINT nIndices;
+    const void* pUserVertices;
+    UINT nUserStride;
+    const void* pUserIndices;
+    D3DFORMAT eUserIndexFormat;
+};
+
+static UINT VertexCount(D3DPRIMITIVETYPE ePrim, UINT nCount)
+{
+    switch (ePrim)
+    {
+    case D3DPT_LINELIST:
+        return nCount * 2;
+    case D3DPT_LINESTRIP:
+        return nCount + 1;
+    case D3DPT_TRIANGLELIST:
+        return nCount * 3;
+    case D3DPT_TRIANGLESTRIP:
+    case D3DPT_TRIANGLEFAN:
+        return nCount + 2;
+    default:
+        return nCount;
+    }
+}
+
+static uint32_t IndexSize(D3DFORMAT eFormat)
+{
+    return eFormat == D3DFMT_INDEX32 ? 4 : 2;
+}
+
+// Part of a vertex or index buffer, clamped to its size.
+template<typename Buffer, typename Desc>
+static void SaveRange(Buffer* pBuffer, const Desc& desc, uint64_t nFirst, uint64_t nSize)
+{
+    nFirst = (std::min<uint64_t>)(nFirst, desc.Size);
+    nSize = (std::min<uint64_t>)(nSize, desc.Size - nFirst);
+
+    // Dunia's dynamic buffers are write only. They refuse a read only lock and may not read back right.
+    const bool bWriteOnly = (desc.Usage & D3DUSAGE_WRITEONLY) != 0;
+    if (bWriteOnly)
+        fputs(" write only", pLog);
+
+    void* pData = nullptr;
+    const DWORD nFlags = bWriteOnly ? 0 : D3DLOCK_READONLY;
+    if (nSize == 0 || FAILED(pBuffer->Lock(static_cast<UINT>(nFirst), static_cast<UINT>(nSize), &pData, nFlags)))
+    {
+        fputs(" not saved\n", pLog);
+        return;
+    }
+    AppendBytes(pData, static_cast<size_t>(nSize));
+    pBuffer->Unlock();
+}
+
+// Where each vertex element sits, the first time a capture draws with the declaration.
+static void LogDeclaration(IDirect3DDevice9* pDevice)
+{
+    IDirect3DVertexDeclaration9* pDeclaration = nullptr;
+    pDevice->GetVertexDeclaration(&pDeclaration);
+    if (!pDeclaration)
+        return;
+
+    fprintf(pLog, "     declaration %p", static_cast<void*>(pDeclaration));
+    D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH + 1]{};
+    UINT nElements = 0;
+    if (SeenObjects.insert(pDeclaration).second && SUCCEEDED(pDeclaration->GetDeclaration(elements, &nElements)))
+    {
+        // The last element only marks the end.
+        for (UINT i = 0; i + 1 < nElements; i++)
+        {
+            const auto& element = elements[i];
+            fprintf(pLog, ", usage %u.%u stream %u offset %u type %u", element.Usage, element.UsageIndex,
+                    element.Stream, element.Offset, element.Type);
+        }
+    }
+    fputc('\n', pLog);
+    pDeclaration->Release();
+}
+
+static void LogUserBuffers(const DrawRange& range)
+{
+    const auto* pVertices = static_cast<const uint8_t*>(range.pUserVertices);
+    fprintf(pLog, "     vertices from %d stride %u", range.nFirstVertex, range.nUserStride);
+    AppendBytes(pVertices + static_cast<size_t>(range.nFirstVertex) * range.nUserStride,
+                static_cast<size_t>(range.nVertices) * range.nUserStride);
+    if (!range.pUserIndices)
+        return;
+
+    const uint32_t nIndexSize = IndexSize(range.eUserIndexFormat);
+    fprintf(pLog, "     indices %u bit", nIndexSize * 8);
+    AppendBytes(range.pUserIndices, static_cast<size_t>(range.nIndices) * nIndexSize);
+}
+
+static void LogIndices(IDirect3DDevice9* pDevice, const DrawRange& range)
+{
+    IDirect3DIndexBuffer9* pIndices = nullptr;
+    pDevice->GetIndices(&pIndices);
+    if (!pIndices)
+        return;
+
+    D3DINDEXBUFFER_DESC desc{};
+    pIndices->GetDesc(&desc);
+    const uint32_t nIndexSize = IndexSize(desc.Format);
+    fprintf(pLog, "     indices %p from %u %u bit", static_cast<void*>(pIndices), range.nFirstIndex, nIndexSize * 8);
+    SaveRange(pIndices, desc, static_cast<uint64_t>(range.nFirstIndex) * nIndexSize,
+              static_cast<uint64_t>(range.nIndices) * nIndexSize);
+    pIndices->Release();
+}
+
+static void LogStreams(IDirect3DDevice9* pDevice, const DrawRange& range)
+{
+    // Stream 0 holds the instance count when a draw is instanced.
+    static constexpr UINT nCountMask = 0x3FFFFFFF;
+    UINT nFrequency = 1;
+    pDevice->GetStreamSourceFreq(0, &nFrequency);
+    const UINT nInstances = (nFrequency & D3DSTREAMSOURCE_INDEXEDDATA) ? nFrequency & nCountMask : 1;
+
+    static constexpr UINT nMaxStreams = 16;
+    for (UINT i = 0; i < nMaxStreams; i++)
+    {
+        IDirect3DVertexBuffer9* pVertices = nullptr;
+        UINT nOffset = 0;
+        UINT nStride = 0;
+        pDevice->GetStreamSource(i, &pVertices, &nOffset, &nStride);
+        if (pVertices && nStride)
+        {
+            pDevice->GetStreamSourceFreq(i, &nFrequency);
+            const bool bInstances = (nFrequency & D3DSTREAMSOURCE_INSTANCEDATA) != 0;
+            const uint64_t nFirst = bInstances ? 0 : (std::max)(range.nFirstVertex, 0);
+            const uint64_t nCount = bInstances ? nInstances : range.nVertices;
+
+            D3DVERTEXBUFFER_DESC desc{};
+            pVertices->GetDesc(&desc);
+            fprintf(pLog, "     stream %u %p %s from %llu stride %u", i, static_cast<void*>(pVertices),
+                    bInstances ? "instances" : "vertices", nFirst, nStride);
+            SaveRange(pVertices, desc, nOffset + nFirst * nStride, nCount * nStride);
+        }
+        SafeRelease(pVertices);
+    }
+}
+
+static void LogBuffers(IDirect3DDevice9* pDevice, const DrawRange& range)
+{
+    LogDeclaration(pDevice);
+    if (range.pUserVertices)
+    {
+        LogUserBuffers(range);
+        return;
+    }
+
+    if (range.nIndices)
+        LogIndices(pDevice, range);
+    LogStreams(pDevice, range);
+}
+
 struct CountedDraw
 {
     uint32_t nDraw;
@@ -892,7 +1120,7 @@ static std::vector<CountedDraw> CountedDraws;
 // Logs a draw and makes it, counting the samples it passes.
 template<typename Call>
 static HRESULT LoggedDraw(IDirect3DDevice9* pDevice, const void* pStack, const char* szKind, uint32_t nPrim,
-                          uint32_t nCount, Call draw)
+                          uint32_t nCount, const DrawRange& range, Call draw)
 {
     const LoggedCall call(pStack);
     if (!call)
@@ -900,6 +1128,7 @@ static HRESULT LoggedDraw(IDirect3DDevice9* pDevice, const void* pStack, const c
 
     CountedDraw counted{ nIndex, nullptr };
     LogDraw(pDevice, szKind, nPrim, nCount);
+    LogBuffers(pDevice, range);
     if (SUCCEEDED(pDevice->CreateQuery(D3DQUERYTYPE_OCCLUSION, &counted.pQuery)))
         counted.pQuery->Issue(D3DISSUE_BEGIN);
 
@@ -997,7 +1226,8 @@ static HRESULT __stdcall Clear(IDirect3DDevice9* pDevice, DWORD nCount, const D3
 
 static HRESULT __stdcall DrawPrimitive(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, UINT nStart, UINT nCount)
 {
-    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw", ePrim, nCount, [&]()
+    const DrawRange range{ static_cast<INT>(nStart), VertexCount(ePrim, nCount) };
+    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw", ePrim, nCount, range, [&]()
     {
         return DrawPrimitiveHook.stdcall<HRESULT>(pDevice, ePrim, nStart, nCount);
     });
@@ -1006,7 +1236,8 @@ static HRESULT __stdcall DrawPrimitive(IDirect3DDevice9* pDevice, D3DPRIMITIVETY
 static HRESULT __stdcall DrawIndexedPrimitive(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, INT nBase,
                                               UINT nMin, UINT nVertices, UINT nStart, UINT nCount)
 {
-    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed", ePrim, nCount, [&]()
+    const DrawRange range{ nBase + static_cast<INT>(nMin), nVertices, nStart, VertexCount(ePrim, nCount) };
+    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed", ePrim, nCount, range, [&]()
     {
         return DrawIndexedPrimitiveHook.stdcall<HRESULT>(pDevice, ePrim, nBase, nMin, nVertices, nStart, nCount);
     });
@@ -1015,7 +1246,8 @@ static HRESULT __stdcall DrawIndexedPrimitive(IDirect3DDevice9* pDevice, D3DPRIM
 static HRESULT __stdcall DrawPrimitiveUP(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, UINT nCount,
                                          const void* pData, UINT nStride)
 {
-    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw up", ePrim, nCount, [&]()
+    const DrawRange range{ 0, VertexCount(ePrim, nCount), 0, 0, pData, nStride };
+    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw up", ePrim, nCount, range, [&]()
     {
         return DrawPrimitiveUPHook.stdcall<HRESULT>(pDevice, ePrim, nCount, pData, nStride);
     });
@@ -1025,7 +1257,9 @@ static HRESULT __stdcall DrawIndexedPrimitiveUP(IDirect3DDevice9* pDevice, D3DPR
                                                 UINT nVertices, UINT nCount, const void* pIndices,
                                                 D3DFORMAT eIndexFormat, const void* pData, UINT nStride)
 {
-    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed up", ePrim, nCount, [&]()
+    const DrawRange range{ static_cast<INT>(nMin), nVertices, 0, VertexCount(ePrim, nCount), pData, nStride, pIndices,
+                           eIndexFormat };
+    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed up", ePrim, nCount, range, [&]()
     {
         return DrawIndexedPrimitiveUPHook.stdcall<HRESULT>(pDevice, ePrim, nMin, nVertices, nCount, pIndices,
                                                            eIndexFormat, pData, nStride);
@@ -1074,6 +1308,7 @@ namespace dx10
 {
 
 static ID3D10Resource* pLastTarget = nullptr;
+static ID3D10DepthStencilView* pLastDepth = nullptr;
 
 static Layout LayoutOf(DXGI_FORMAT eFormat)
 {
@@ -1137,11 +1372,12 @@ static DXGI_FORMAT TypedOf(DXGI_FORMAT eFormat)
     }
 }
 
-// The top level of the first slice, where the cpu can read it.
-static ID3D10Texture2D* StagingCopy(ID3D10Device* pDevice, ID3D10Texture2D* pSource)
+// The top level of a slice, where the cpu can read it.
+static ID3D10Texture2D* StagingCopy(ID3D10Device* pDevice, ID3D10Texture2D* pSource, UINT nSlice = 0)
 {
     D3D10_TEXTURE2D_DESC desc{};
     pSource->GetDesc(&desc);
+    const UINT nSubresource = nSlice * desc.MipLevels;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
     desc.Usage = D3D10_USAGE_STAGING;
@@ -1151,7 +1387,7 @@ static ID3D10Texture2D* StagingCopy(ID3D10Device* pDevice, ID3D10Texture2D* pSou
 
     ID3D10Texture2D* pStaging = nullptr;
     if (SUCCEEDED(pDevice->CreateTexture2D(&desc, nullptr, &pStaging)))
-        pDevice->CopySubresourceRegion(pStaging, 0, 0, 0, 0, pSource, 0, nullptr);
+        pDevice->CopySubresourceRegion(pStaging, 0, 0, 0, 0, pSource, nSubresource, nullptr);
     return pStaging;
 }
 
@@ -1226,6 +1462,84 @@ static void StepTarget(ID3D10Device* pDevice, ID3D10Resource* pTarget)
     pLastTarget = pTarget;
     if (pLastTarget)
         pLastTarget->AddRef();
+}
+
+// The depth half of a depth stencil format.
+static DXGI_FORMAT DepthFormat(DXGI_FORMAT eFormat)
+{
+    switch (eFormat)
+    {
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+        return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_D16_UNORM:
+        return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// As a DDS, since depth needs more than a bitmap's 8 bits.
+static void SaveDepth(ID3D10Device* pDevice, ID3D10DepthStencilView* pView)
+{
+    ID3D10Resource* pResource = nullptr;
+    ID3D10Texture2D* pTexture = nullptr;
+    pView->GetResource(&pResource);
+    pResource->QueryInterface(__uuidof(ID3D10Texture2D), reinterpret_cast<void**>(&pTexture));
+    pResource->Release();
+    if (!pTexture)
+        return;
+
+    D3D10_DEPTH_STENCIL_VIEW_DESC view{};
+    D3D10_TEXTURE2D_DESC desc{};
+    pView->GetDesc(&view);
+    pTexture->GetDesc(&desc);
+
+    char szName[48];
+    snprintf(szName, sizeof(szName), "%04u_depth_%p.dds", nIndex, static_cast<void*>(pView));
+
+    // A multisampled one cannot be copied out or resolved.
+    bool bSaved = false;
+    if (desc.SampleDesc.Count == 1)
+    {
+        const bool bArray = view.ViewDimension == D3D10_DSV_DIMENSION_TEXTURE2DARRAY;
+        ID3D10Texture2D* pStaging = StagingCopy(pDevice, pTexture, bArray ? view.Texture2DArray.FirstArraySlice : 0);
+        D3D10_MAPPED_TEXTURE2D mapped{};
+        if (pStaging && SUCCEEDED(pStaging->Map(0, D3D10_MAP_READ, 0, &mapped)))
+        {
+            bSaved = SaveDds(CaptureDir / szName, DepthFormat(desc.Format), static_cast<const uint8_t*>(mapped.pData),
+                             mapped.RowPitch, desc.Width, desc.Height);
+            pStaging->Unmap(0);
+        }
+        SafeRelease(pStaging);
+    }
+    if (!bSaved)
+        fprintf(pLog, "     %s not saved, format %u samples %u\n", szName, desc.Format, desc.SampleDesc.Count);
+    pTexture->Release();
+}
+
+// The frame moves to another depth buffer: save the one it leaves.
+static void StepDepth(ID3D10Device* pDevice, ID3D10DepthStencilView* pDepth)
+{
+    if (pDepth == pLastDepth)
+        return;
+
+    if (pLastDepth)
+    {
+        SaveDepth(pDevice, pLastDepth);
+        pLastDepth->Release();
+    }
+
+    pLastDepth = pDepth;
+    if (pLastDepth)
+        pLastDepth->AddRef();
 }
 
 // First vec4 of the pixel shader's slot 0 buffer; for the alpha tested materials that is AlphaValues.
@@ -1408,7 +1722,7 @@ static void LogTexture(ID3D10Device* pDevice, ID3D10ShaderResourceView* pView)
     ID3D10Resource* pResource = nullptr;
     pView->GetResource(&pResource);
     pResource->Release(); // the view keeps it
-    if (!SeenTextures.insert(pResource).second)
+    if (!SeenObjects.insert(pResource).second)
         return;
 
     fprintf(pLog, "     texture %p", static_cast<void*>(pResource));
@@ -1463,6 +1777,7 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
         pTargetView->GetResource(&pTarget);
 
     StepTarget(pDevice, pTarget);
+    StepDepth(pDevice, pDepthView);
 
     D3D10_PRIMITIVE_TOPOLOGY eTopology = D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
     pDevice->IAGetPrimitiveTopology(&eTopology);
@@ -1471,6 +1786,12 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
             nInstances, static_cast<void*>(pTarget), static_cast<void*>(pDepthView));
     fprintf(pLog, " vs %p %016llx ps %p %016llx", static_cast<void*>(pVertex), ShaderHash("vs", pVertex),
             static_cast<void*>(pPixel), ShaderHash("ps", pPixel));
+
+    D3D10_VIEWPORT viewport{};
+    UINT nViewports = 1;
+    pDevice->RSGetViewports(&nViewports, &viewport);
+    fprintf(pLog, " viewport %d %d %u %u z %g %g", viewport.TopLeftX, viewport.TopLeftY, viewport.Width,
+            viewport.Height, viewport.MinDepth, viewport.MaxDepth);
 
     static constexpr UINT nSlots = 16;
     ID3D10ShaderResourceView* pViews[nSlots * 2]{}; // pixel shader's, then vertex shader's
@@ -1504,6 +1825,155 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     SafeRelease(pTargetView);
 }
 
+// An input layout cannot be asked what it holds, so each is described when the game makes it.
+struct LayoutInfo
+{
+    std::string szElements;
+    uint32_t nInstanceSlots = 0; // a bit per slot
+};
+static std::unordered_map<void*, LayoutInfo> Layouts;
+
+static void RememberLayout(void* pLayout, const D3D10_INPUT_ELEMENT_DESC* pElements, UINT nElements)
+{
+    LayoutInfo info;
+    for (UINT i = 0; i < nElements; i++)
+    {
+        const auto& element = pElements[i];
+        info.szElements += std::format(", {}{} slot {} offset {} fmt {}", element.SemanticName, element.SemanticIndex,
+                                       element.InputSlot, static_cast<int32_t>(element.AlignedByteOffset),
+                                       static_cast<uint32_t>(element.Format));
+        if (element.InputSlotClass == D3D10_INPUT_PER_INSTANCE_DATA)
+            info.nInstanceSlots |= 1u << element.InputSlot;
+    }
+
+    std::lock_guard lock(CodeLock);
+    Layouts[pLayout] = std::move(info);
+}
+
+// Logs the bound layout, in full the first time, and returns which slots hold instances.
+static uint32_t LogLayout(ID3D10Device* pDevice)
+{
+    ID3D10InputLayout* pLayout = nullptr;
+    pDevice->IAGetInputLayout(&pLayout);
+    if (!pLayout)
+        return 0;
+
+    fprintf(pLog, "     layout %p", static_cast<void*>(pLayout));
+    const bool bNew = SeenObjects.insert(pLayout).second;
+    uint32_t nInstanceSlots = 0;
+
+    std::lock_guard lock(CodeLock);
+    if (const auto layout = Layouts.find(pLayout); layout != Layouts.end())
+    {
+        nInstanceSlots = layout->second.nInstanceSlots;
+        if (bNew)
+            fputs(layout->second.szElements.c_str(), pLog);
+    }
+    else
+    {
+        fputs(" unknown, made before the hooks", pLog);
+    }
+    fputc('\n', pLog);
+    pLayout->Release();
+    return nInstanceSlots;
+}
+
+// What a draw reads. The indices are set only by indexed ones, whose vertices count from the base vertex.
+struct DrawRange
+{
+    INT nFirstVertex;
+    UINT nVertices;
+    UINT nFirstIndex;
+    UINT nIndices;
+    UINT nFirstInstance;
+    UINT nInstances;
+};
+
+// Part of a buffer, clamped to its size.
+static std::vector<uint8_t> ReadBuffer(ID3D10Device* pDevice, ID3D10Buffer* pBuffer, uint64_t nFirst, uint64_t nSize)
+{
+    D3D10_BUFFER_DESC desc{};
+    pBuffer->GetDesc(&desc);
+    const UINT nStart = static_cast<UINT>((std::min<uint64_t>)(nFirst, desc.ByteWidth));
+    const UINT nBytes = static_cast<UINT>((std::min<uint64_t>)(nSize, desc.ByteWidth - nStart));
+    std::vector<uint8_t> vData;
+    if (nBytes == 0)
+        return vData;
+
+    desc = {};
+    desc.ByteWidth = nBytes;
+    desc.Usage = D3D10_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+
+    ID3D10Buffer* pStaging = nullptr;
+    if (SUCCEEDED(pDevice->CreateBuffer(&desc, nullptr, &pStaging)))
+    {
+        const D3D10_BOX box{ nStart, 0, 0, nStart + nBytes, 1, 1 };
+        pDevice->CopySubresourceRegion(pStaging, 0, 0, 0, 0, pBuffer, 0, &box);
+        uint8_t* pData = nullptr;
+        if (SUCCEEDED(pStaging->Map(D3D10_MAP_READ, 0, reinterpret_cast<void**>(&pData))))
+        {
+            vData.assign(pData, pData + nBytes);
+            pStaging->Unmap();
+        }
+    }
+    SafeRelease(pStaging);
+    return vData;
+}
+
+// Saves the indices and turns the range into the vertices they reach.
+static void LogIndices(ID3D10Device* pDevice, DrawRange& range)
+{
+    ID3D10Buffer* pIndices = nullptr;
+    DXGI_FORMAT eFormat = DXGI_FORMAT_UNKNOWN;
+    UINT nOffset = 0;
+    pDevice->IAGetIndexBuffer(&pIndices, &eFormat, &nOffset);
+    if (!pIndices)
+        return;
+
+    const uint32_t nIndexSize = eFormat == DXGI_FORMAT_R32_UINT ? 4 : 2;
+    const auto vIndices = ReadBuffer(pDevice, pIndices, nOffset + static_cast<uint64_t>(range.nFirstIndex) * nIndexSize,
+                                     static_cast<uint64_t>(range.nIndices) * nIndexSize);
+    fprintf(pLog, "     indices %p from %u %u bit", static_cast<void*>(pIndices), range.nFirstIndex, nIndexSize * 8);
+    AppendBytes(vIndices.data(), vIndices.size());
+    pIndices->Release();
+
+    const auto reached = RangeOf(vIndices, nIndexSize);
+    if (reached.nMin > reached.nMax)
+        return;
+
+    range.nFirstVertex += static_cast<INT>(reached.nMin);
+    range.nVertices = reached.nMax - reached.nMin + 1;
+}
+
+static void LogBuffers(ID3D10Device* pDevice, DrawRange range)
+{
+    const uint32_t nInstanceSlots = LogLayout(pDevice);
+    if (range.nIndices)
+        LogIndices(pDevice, range);
+
+    static constexpr UINT nMaxStreams = D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+    ID3D10Buffer* pStreams[nMaxStreams]{};
+    UINT nStrides[nMaxStreams]{};
+    UINT nOffsets[nMaxStreams]{};
+    pDevice->IAGetVertexBuffers(0, nMaxStreams, pStreams, nStrides, nOffsets);
+    for (UINT i = 0; i < nMaxStreams; i++)
+    {
+        if (pStreams[i] && nStrides[i])
+        {
+            const bool bInstances = (nInstanceSlots >> i & 1) != 0;
+            const uint64_t nFirst = bInstances ? range.nFirstInstance : (std::max)(range.nFirstVertex, 0);
+            const uint64_t nCount = bInstances ? range.nInstances : range.nVertices;
+            const auto vData = ReadBuffer(pDevice, pStreams[i], nOffsets[i] + nFirst * nStrides[i],
+                                          nCount * nStrides[i]);
+            fprintf(pLog, "     stream %u %p %s from %llu stride %u", i, static_cast<void*>(pStreams[i]),
+                    bInstances ? "instances" : "vertices", nFirst, nStrides[i]);
+            AppendBytes(vData.data(), vData.size());
+        }
+        SafeRelease(pStreams[i]);
+    }
+}
+
 struct CountedDraw
 {
     uint32_t nDraw;
@@ -1513,15 +1983,16 @@ static std::vector<CountedDraw> CountedDraws;
 
 // Logs a draw and makes it, counting the samples it passes.
 template<typename Call>
-static void LoggedDraw(ID3D10Device* pDevice, const void* pStack, const char* szKind, uint32_t nCount,
-                       uint32_t nInstances, Call draw)
+static void LoggedDraw(ID3D10Device* pDevice, const void* pStack, const char* szKind, const DrawRange& range,
+                       Call draw)
 {
     const LoggedCall call(pStack);
     if (!call)
         return draw();
 
     CountedDraw counted{ nIndex, nullptr };
-    LogDraw(pDevice, szKind, nCount, nInstances);
+    LogDraw(pDevice, szKind, range.nIndices ? range.nIndices : range.nVertices, range.nInstances);
+    LogBuffers(pDevice, range);
     const D3D10_QUERY_DESC desc{ D3D10_QUERY_OCCLUSION, 0 };
     if (SUCCEEDED(pDevice->CreateQuery(&desc, &counted.pQuery)))
         counted.pQuery->Begin();
@@ -1566,6 +2037,7 @@ static constexpr size_t nCopyResourceSlot = 33;
 static constexpr size_t nClearRenderTargetViewSlot = 35;
 static constexpr size_t nClearDepthStencilViewSlot = 36;
 static constexpr size_t nResolveSubresourceSlot = 38;
+static constexpr size_t nCreateInputLayoutSlot = 78;
 static constexpr size_t nCreateVertexShaderSlot = 79;
 static constexpr size_t nCreatePixelShaderSlot = 82;
 
@@ -1578,8 +2050,19 @@ static SafetyHookInline CopyResourceHook{};
 static SafetyHookInline ClearRenderTargetViewHook{};
 static SafetyHookInline ClearDepthStencilViewHook{};
 static SafetyHookInline ResolveSubresourceHook{};
+static SafetyHookInline CreateInputLayoutHook{};
 static SafetyHookInline CreateVertexShaderHook{};
 static SafetyHookInline CreatePixelShaderHook{};
+
+static HRESULT STDMETHODCALLTYPE CreateInputLayout(ID3D10Device* pDevice, const D3D10_INPUT_ELEMENT_DESC* pElements,
+                                                  UINT nElements, const void* pCode, SIZE_T nSize,
+                                                  ID3D10InputLayout** ppLayout)
+{
+    const auto hr = CreateInputLayoutHook.stdcall<HRESULT>(pDevice, pElements, nElements, pCode, nSize, ppLayout);
+    if (SUCCEEDED(hr) && ppLayout && *ppLayout)
+        RememberLayout(*ppLayout, pElements, nElements);
+    return hr;
+}
 
 // Hooked after the shadow filter's, so this sees the game's own bytecode.
 static HRESULT STDMETHODCALLTYPE CreateVertexShader(ID3D10Device* pDevice, const void* pCode, SIZE_T nSize,
@@ -1602,7 +2085,8 @@ static HRESULT STDMETHODCALLTYPE CreatePixelShader(ID3D10Device* pDevice, const 
 
 static void __stdcall DrawIndexed(ID3D10Device* pDevice, UINT nCount, UINT nStart, INT nBase)
 {
-    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed", nCount, 1, [&]()
+    const DrawRange range{ nBase, 0, nStart, nCount, 0, 1 };
+    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed", range, [&]()
     {
         DrawIndexedHook.stdcall<void>(pDevice, nCount, nStart, nBase);
     });
@@ -1610,7 +2094,8 @@ static void __stdcall DrawIndexed(ID3D10Device* pDevice, UINT nCount, UINT nStar
 
 static void __stdcall Draw(ID3D10Device* pDevice, UINT nCount, UINT nStart)
 {
-    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw", nCount, 1, [&]()
+    const DrawRange range{ static_cast<INT>(nStart), nCount, 0, 0, 0, 1 };
+    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw", range, [&]()
     {
         DrawHook.stdcall<void>(pDevice, nCount, nStart);
     });
@@ -1619,7 +2104,8 @@ static void __stdcall Draw(ID3D10Device* pDevice, UINT nCount, UINT nStart)
 static void __stdcall DrawIndexedInstanced(ID3D10Device* pDevice, UINT nCount, UINT nInstances, UINT nStart,
                                            INT nBase, UINT nStartInstance)
 {
-    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed instanced", nCount, nInstances, [&]()
+    const DrawRange range{ nBase, 0, nStart, nCount, nStartInstance, nInstances };
+    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed instanced", range, [&]()
     {
         DrawIndexedInstancedHook.stdcall<void>(pDevice, nCount, nInstances, nStart, nBase, nStartInstance);
     });
@@ -1628,7 +2114,8 @@ static void __stdcall DrawIndexedInstanced(ID3D10Device* pDevice, UINT nCount, U
 static void __stdcall DrawInstanced(ID3D10Device* pDevice, UINT nCount, UINT nInstances, UINT nStart,
                                     UINT nStartInstance)
 {
-    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw instanced", nCount, nInstances, [&]()
+    const DrawRange range{ static_cast<INT>(nStart), nCount, 0, 0, nStartInstance, nInstances };
+    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw instanced", range, [&]()
     {
         DrawInstancedHook.stdcall<void>(pDevice, nCount, nInstances, nStart, nStartInstance);
     });
@@ -1696,6 +2183,7 @@ static void Install(ID3D10Device* pDevice)
     ClearRenderTargetViewHook = safetyhook::create_inline(ppVTable[nClearRenderTargetViewSlot], ClearRenderTargetView);
     ClearDepthStencilViewHook = safetyhook::create_inline(ppVTable[nClearDepthStencilViewSlot], ClearDepthStencilView);
     ResolveSubresourceHook = safetyhook::create_inline(ppVTable[nResolveSubresourceSlot], ResolveSubresource);
+    CreateInputLayoutHook = safetyhook::create_inline(ppVTable[nCreateInputLayoutSlot], CreateInputLayout);
     CreateVertexShaderHook = safetyhook::create_inline(ppVTable[nCreateVertexShaderSlot], CreateVertexShader);
     CreatePixelShaderHook = safetyhook::create_inline(ppVTable[nCreatePixelShaderSlot], CreatePixelShader);
 }
@@ -1711,6 +2199,7 @@ static void FrameEnd(ID3D10Device* pDevice, IDXGISwapChain* pSwapChain)
 
     const LoggedCall call;
     StepTarget(pDevice, nullptr);
+    StepDepth(pDevice, nullptr);
 
     // Fetched fresh: a held reference to buffer zero fails the next ResizeBuffers.
     ID3D10Texture2D* pBackBuffer = nullptr;
