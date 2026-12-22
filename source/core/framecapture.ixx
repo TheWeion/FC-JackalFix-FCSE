@@ -2,6 +2,7 @@ module;
 
 #include <common.hxx>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,15 +14,22 @@ module;
 #include <d3d9.h>
 #include <d3d10.h>
 #include <d3dcompiler.h>
+#include <DbgHelp.h>
+#include <intrin.h>
+
+#pragma comment(lib, "dbghelp.lib")
 
 export module framecapture;
 
 import common;
+import dunia;
+import logging;
 import settings;
 import debug;
 
-// One frame, frame end to frame end: a line per draw and clear in frame.txt, each render target
-// saved as the frame moves off it, the finished backbuffer last. D3D9 shaders as disassembly.
+// One frame, frame end to frame end: a line per draw, clear and copy in frame.txt with the code that
+// made it, each render target saved as the frame moves off it, the finished backbuffer last. D3D9
+// shaders as disassembly. state.dmp holds the threads and memory the frame ended with.
 
 template<typename T>
 static void SafeRelease(T*& ptr)
@@ -30,7 +38,7 @@ static void SafeRelease(T*& ptr)
 }
 
 static int nCaptureKey = 0;
-static bool bKeyLatch = false;
+static std::atomic<bool> bWanted = false; // stays set while no frame ends
 
 static FILE* pLog = nullptr;
 static std::filesystem::path CaptureDir;
@@ -238,22 +246,22 @@ static void WriteBmp(const char* szName, Layout eLayout, const uint8_t* pBits, u
 
 // Capture lifetime
 
-static bool Capturing()
+static std::filesystem::path MakeFolder(const char* szPrefix)
 {
-    return pLog != nullptr;
+    SYSTEMTIME tm{};
+    GetLocalTime(&tm);
+    char szName[32];
+    snprintf(szName, sizeof(szName), "%s%02u%02u%02u", szPrefix, tm.wHour, tm.wMinute, tm.wSecond);
+
+    std::error_code ec;
+    const auto folder = GetThisModulePath() / "captures" / szName;
+    std::filesystem::create_directories(folder, ec);
+    return folder;
 }
 
 static void Start()
 {
-    SYSTEMTIME tm{};
-    GetLocalTime(&tm);
-    char szStamp[32];
-    snprintf(szStamp, sizeof(szStamp), "%02u%02u%02u", tm.wHour, tm.wMinute, tm.wSecond);
-
-    std::error_code ec;
-    CaptureDir = GetThisModulePath() / "captures" / szStamp;
-    std::filesystem::create_directories(CaptureDir, ec);
-
+    CaptureDir = MakeFolder("");
     pLog = _wfopen((CaptureDir / "frame.txt").c_str(), L"w");
     nIndex = 0;
     SavedShaders.clear();
@@ -266,22 +274,149 @@ static void Stop()
     pLog = nullptr;
 }
 
+// Every thread's stack and all memory the game can write, opens in WinDbg and Visual Studio.
+static void WriteState(const std::filesystem::path& folder)
+{
+    const auto path = folder / "state.dmp";
+    const auto hFile = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+        return;
+
+    constexpr auto nType = static_cast<MINIDUMP_TYPE>(MiniDumpWithDataSegs | MiniDumpWithPrivateReadWriteMemory
+        | MiniDumpWithHandleData | MiniDumpWithThreadInfo);
+    if (!MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hFile, nType, nullptr, nullptr, nullptr))
+        LogWarn("FrameCapture: state.dmp not written, error 0x{:08X}", GetLastError());
+
+    CloseHandle(hFile);
+}
+
+static bool HasFocus()
+{
+    DWORD nProcess = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &nProcess);
+    return nProcess == GetCurrentProcessId();
+}
+
+// On its own thread, so the key still works when the game hangs.
+static DWORD WINAPI WatchKey(LPVOID)
+{
+    static constexpr DWORD nInterval = 20;
+    bool bLatch = false;
+    for (;; Sleep(nInterval))
+    {
+        const bool bDown = nCaptureKey != 0 && (GetAsyncKeyState(nCaptureKey) & 0x8000) != 0;
+        const bool bPressed = bDown && !bLatch;
+        bLatch = bDown;
+        if (!bPressed || pLog)
+            continue;
+
+        // No frame took the last press, so the game hangs. Windows may hold the focus by then.
+        if (bWanted)
+            WriteState(MakeFolder("hang_"));
+        else if (HasFocus())
+            bWanted = true;
+    }
+}
+
 // Frame end, after everything else drawn there: true when this frame end is the capture's last.
 static bool UpdateCapture()
 {
-    if (Capturing())
+    if (pLog)
         return true;
 
-    DWORD nProcess = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &nProcess);
-    const bool bDown = nCaptureKey != 0 && nProcess == GetCurrentProcessId()
-        && (GetAsyncKeyState(nCaptureKey) & 0x8000) != 0;
-
-    if (bDown && !bKeyLatch)
+    if (bWanted.exchange(false))
         Start();
-
-    bKeyLatch = bDown;
     return false;
+}
+
+static void Finish()
+{
+    WriteState(CaptureDir);
+    Stop();
+}
+
+// Calls
+
+static std::mutex LogLock;
+static thread_local bool bLoggingCall = false;
+static const uintptr_t* pCallStack = nullptr; // the logged call's return address and what is above it
+
+// One call being logged, from any thread. False outside a capture and for the copies a capture makes.
+class LoggedCall
+{
+public:
+    explicit LoggedCall(const void* pStack = nullptr)
+    {
+        if (!pLog || bLoggingCall)
+            return;
+
+        lock = std::unique_lock(LogLock);
+        bLogged = pLog != nullptr; // another thread may have ended the capture
+        bLoggingCall = bLogged;
+        pCallStack = static_cast<const uintptr_t*>(pStack);
+    }
+
+    ~LoggedCall()
+    {
+        if (bLogged)
+            bLoggingCall = false;
+    }
+
+    LoggedCall(const LoggedCall&) = delete;
+    LoggedCall& operator=(const LoggedCall&) = delete;
+
+    explicit operator bool() const
+    {
+        return bLogged;
+    }
+
+private:
+    std::unique_lock<std::mutex> lock;
+    bool bLogged = false;
+};
+
+static bool FollowsCall(const uint8_t* pCode)
+{
+    if (pCode[-5] == 0xE8)
+        return true;
+
+    // FF /2 is 2 to 7 bytes long, by addressing mode.
+    for (int nLength = 2; nLength <= 7; nLength++)
+    {
+        if (pCode[-nLength] == 0xFF && (pCode[1 - nLength] & 0x38) == 0x10)
+            return true;
+    }
+    return false;
+}
+
+// Ends a call's line with Dunia's return addresses as Ghidra shows them, nearest first. Dunia keeps no
+// frame pointers, so the whole stack is searched and an address left by an earlier call can show up.
+static void LogCallers()
+{
+    static constexpr int nMaxCallers = 12;
+    static constexpr uintptr_t nGhidraBase = 0x10000000;
+
+    const auto* pBase = reinterpret_cast<const uint8_t*>(hDunia);
+    const auto* pDos = reinterpret_cast<const IMAGE_DOS_HEADER*>(pBase);
+    const auto* pNt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(pBase + pDos->e_lfanew);
+    const auto nBase = reinterpret_cast<uintptr_t>(pBase);
+    const auto nCode = nBase + pNt->OptionalHeader.BaseOfCode;
+    const auto nCodeEnd = nCode + pNt->OptionalHeader.SizeOfCode;
+    const auto* pStackEnd = static_cast<const uintptr_t*>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
+
+    fprintf(pLog, " | thread %lu", GetCurrentThreadId());
+    int nFound = 0;
+    for (const auto* p = pCallStack; p < pStackEnd && nFound < nMaxCallers; p++)
+    {
+        // Past the first bytes, as FollowsCall looks back.
+        if (*p < nCode + 7 || *p >= nCodeEnd || !FollowsCall(reinterpret_cast<const uint8_t*>(*p)))
+            continue;
+
+        fprintf(pLog, " %08X", static_cast<uint32_t>(*p - nBase + nGhidraBase));
+        nFound++;
+    }
+    fputc('\n', pLog);
 }
 
 // Disassembly for D3D9 shaders, through the system compiler.
@@ -457,7 +592,7 @@ static void LogDraw(IDirect3DDevice9* pDevice, const char* szKind, uint32_t nPri
             fprintf(pLog, " t%lu %p", i, static_cast<void*>(pTexture));
         SafeRelease(pTexture);
     }
-    fputc('\n', pLog);
+    LogCallers();
 
     SaveShader("vs", pVertex);
     SaveShader("ps", pPixel);
@@ -468,30 +603,64 @@ static void LogDraw(IDirect3DDevice9* pDevice, const char* szKind, uint32_t nPri
     SafeRelease(pTarget);
 }
 
+static void LogCopy(const char* szKind, IDirect3DSurface9* pSource, IDirect3DSurface9* pDest)
+{
+    D3DSURFACE_DESC source{};
+    D3DSURFACE_DESC dest{};
+    if (pSource)
+        pSource->GetDesc(&source);
+    if (pDest)
+        pDest->GetDesc(&dest);
+
+    fprintf(pLog, "%04u %s %p %ux%u fmt %u to %p %ux%u fmt %u", nIndex++, szKind, static_cast<void*>(pSource),
+            source.Width, source.Height, source.Format, static_cast<void*>(pDest), dest.Width, dest.Height, dest.Format);
+    LogCallers();
+}
+
 // IDirect3DDevice9 vtable slots.
+static constexpr size_t nGetRenderTargetDataSlot = 32;
+static constexpr size_t nStretchRectSlot = 34;
 static constexpr size_t nClearSlot = 43;
 static constexpr size_t nDrawPrimitiveSlot = 81;
 static constexpr size_t nDrawIndexedPrimitiveSlot = 82;
 static constexpr size_t nDrawPrimitiveUPSlot = 83;
 static constexpr size_t nDrawIndexedPrimitiveUPSlot = 84;
 
+static SafetyHookInline GetRenderTargetDataHook{};
+static SafetyHookInline StretchRectHook{};
 static SafetyHookInline ClearHook{};
 static SafetyHookInline DrawPrimitiveHook{};
 static SafetyHookInline DrawIndexedPrimitiveHook{};
 static SafetyHookInline DrawPrimitiveUPHook{};
 static SafetyHookInline DrawIndexedPrimitiveUPHook{};
 
+static HRESULT __stdcall GetRenderTargetData(IDirect3DDevice9* pDevice, IDirect3DSurface9* pSource,
+                                             IDirect3DSurface9* pDest)
+{
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
+        LogCopy("cpu reads", pSource, pDest);
+    return GetRenderTargetDataHook.stdcall<HRESULT>(pDevice, pSource, pDest);
+}
+
+static HRESULT __stdcall StretchRect(IDirect3DDevice9* pDevice, IDirect3DSurface9* pSource, const RECT* pSourceRect,
+                                     IDirect3DSurface9* pDest, const RECT* pDestRect, D3DTEXTUREFILTERTYPE eFilter)
+{
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
+        LogCopy("stretch", pSource, pDest);
+    return StretchRectHook.stdcall<HRESULT>(pDevice, pSource, pSourceRect, pDest, pDestRect, eFilter);
+}
+
 static HRESULT __stdcall Clear(IDirect3DDevice9* pDevice, DWORD nCount, const D3DRECT* pRects, DWORD nFlags,
                                D3DCOLOR nColor, float fZ, DWORD nStencil)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
         LogDraw(pDevice, "clear", nFlags, nColor);
     return ClearHook.stdcall<HRESULT>(pDevice, nCount, pRects, nFlags, nColor, fZ, nStencil);
 }
 
 static HRESULT __stdcall DrawPrimitive(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, UINT nStart, UINT nCount)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
         LogDraw(pDevice, "draw", ePrim, nCount);
     return DrawPrimitiveHook.stdcall<HRESULT>(pDevice, ePrim, nStart, nCount);
 }
@@ -499,7 +668,7 @@ static HRESULT __stdcall DrawPrimitive(IDirect3DDevice9* pDevice, D3DPRIMITIVETY
 static HRESULT __stdcall DrawIndexedPrimitive(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, INT nBase,
                                               UINT nMin, UINT nVertices, UINT nStart, UINT nCount)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
         LogDraw(pDevice, "draw indexed", ePrim, nCount);
     return DrawIndexedPrimitiveHook.stdcall<HRESULT>(pDevice, ePrim, nBase, nMin, nVertices, nStart, nCount);
 }
@@ -507,7 +676,7 @@ static HRESULT __stdcall DrawIndexedPrimitive(IDirect3DDevice9* pDevice, D3DPRIM
 static HRESULT __stdcall DrawPrimitiveUP(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, UINT nCount,
                                          const void* pData, UINT nStride)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
         LogDraw(pDevice, "draw up", ePrim, nCount);
     return DrawPrimitiveUPHook.stdcall<HRESULT>(pDevice, ePrim, nCount, pData, nStride);
 }
@@ -516,7 +685,7 @@ static HRESULT __stdcall DrawIndexedPrimitiveUP(IDirect3DDevice9* pDevice, D3DPR
                                                 UINT nVertices, UINT nCount, const void* pIndices,
                                                 D3DFORMAT eIndexFormat, const void* pData, UINT nStride)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
         LogDraw(pDevice, "draw indexed up", ePrim, nCount);
     return DrawIndexedPrimitiveUPHook.stdcall<HRESULT>(pDevice, ePrim, nMin, nVertices, nCount, pIndices,
                                                        eIndexFormat, pData, nStride);
@@ -525,6 +694,8 @@ static HRESULT __stdcall DrawIndexedPrimitiveUP(IDirect3DDevice9* pDevice, D3DPR
 static void Install(IDirect3DDevice9* pDevice)
 {
     auto** ppVTable = *reinterpret_cast<void***>(pDevice);
+    GetRenderTargetDataHook = safetyhook::create_inline(ppVTable[nGetRenderTargetDataSlot], GetRenderTargetData);
+    StretchRectHook = safetyhook::create_inline(ppVTable[nStretchRectSlot], StretchRect);
     ClearHook = safetyhook::create_inline(ppVTable[nClearSlot], Clear);
     DrawPrimitiveHook = safetyhook::create_inline(ppVTable[nDrawPrimitiveSlot], DrawPrimitive);
     DrawIndexedPrimitiveHook = safetyhook::create_inline(ppVTable[nDrawIndexedPrimitiveSlot], DrawIndexedPrimitive);
@@ -542,6 +713,7 @@ static void FrameEnd(IDirect3DDevice9* pDevice)
     if (!UpdateCapture())
         return;
 
+    const LoggedCall call;
     IDirect3DSurface9* pBackBuffer = nullptr;
     if (SUCCEEDED(pDevice->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &pBackBuffer)) && pBackBuffer)
     {
@@ -549,7 +721,7 @@ static void FrameEnd(IDirect3DDevice9* pDevice)
         SaveSurface(pDevice, pBackBuffer, "final");
         pBackBuffer->Release();
     }
-    Stop();
+    Finish();
 }
 
 }
@@ -924,7 +1096,7 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     LogPixelConstants(pDevice);
     LogCascadeConstants(pDevice);
     LogSliceConstants(pDevice);
-    fputc('\n', pLog);
+    LogCallers();
 
     SafeRelease(pTarget);
     SafeRelease(pPixel);
@@ -933,12 +1105,22 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     SafeRelease(pTargetView);
 }
 
+static void LogCopy(const char* szKind, ID3D10Resource* pSource, ID3D10Resource* pDest)
+{
+    fprintf(pLog, "%04u %s %p to %p", nIndex++, szKind, static_cast<void*>(pSource), static_cast<void*>(pDest));
+    LogCallers();
+}
+
 // ID3D10Device vtable slots.
 static constexpr size_t nDrawIndexedSlot = 8;
 static constexpr size_t nDrawSlot = 9;
 static constexpr size_t nDrawIndexedInstancedSlot = 14;
 static constexpr size_t nDrawInstancedSlot = 15;
+static constexpr size_t nCopySubresourceRegionSlot = 32;
+static constexpr size_t nCopyResourceSlot = 33;
 static constexpr size_t nClearRenderTargetViewSlot = 35;
+static constexpr size_t nClearDepthStencilViewSlot = 36;
+static constexpr size_t nResolveSubresourceSlot = 38;
 static constexpr size_t nCreateVertexShaderSlot = 79;
 static constexpr size_t nCreatePixelShaderSlot = 82;
 
@@ -946,7 +1128,11 @@ static SafetyHookInline DrawIndexedHook{};
 static SafetyHookInline DrawHook{};
 static SafetyHookInline DrawIndexedInstancedHook{};
 static SafetyHookInline DrawInstancedHook{};
+static SafetyHookInline CopySubresourceRegionHook{};
+static SafetyHookInline CopyResourceHook{};
 static SafetyHookInline ClearRenderTargetViewHook{};
+static SafetyHookInline ClearDepthStencilViewHook{};
+static SafetyHookInline ResolveSubresourceHook{};
 static SafetyHookInline CreateVertexShaderHook{};
 static SafetyHookInline CreatePixelShaderHook{};
 
@@ -971,14 +1157,14 @@ static HRESULT STDMETHODCALLTYPE CreatePixelShader(ID3D10Device* pDevice, const 
 
 static void __stdcall DrawIndexed(ID3D10Device* pDevice, UINT nCount, UINT nStart, INT nBase)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
         LogDraw(pDevice, "draw indexed", nCount, 1);
     DrawIndexedHook.stdcall<void>(pDevice, nCount, nStart, nBase);
 }
 
 static void __stdcall Draw(ID3D10Device* pDevice, UINT nCount, UINT nStart)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
         LogDraw(pDevice, "draw", nCount, 1);
     DrawHook.stdcall<void>(pDevice, nCount, nStart);
 }
@@ -986,7 +1172,7 @@ static void __stdcall Draw(ID3D10Device* pDevice, UINT nCount, UINT nStart)
 static void __stdcall DrawIndexedInstanced(ID3D10Device* pDevice, UINT nCount, UINT nInstances, UINT nStart,
                                            INT nBase, UINT nStartInstance)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
         LogDraw(pDevice, "draw indexed instanced", nCount, nInstances);
     DrawIndexedInstancedHook.stdcall<void>(pDevice, nCount, nInstances, nStart, nBase, nStartInstance);
 }
@@ -994,23 +1180,59 @@ static void __stdcall DrawIndexedInstanced(ID3D10Device* pDevice, UINT nCount, U
 static void __stdcall DrawInstanced(ID3D10Device* pDevice, UINT nCount, UINT nInstances, UINT nStart,
                                     UINT nStartInstance)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
         LogDraw(pDevice, "draw instanced", nCount, nInstances);
     DrawInstancedHook.stdcall<void>(pDevice, nCount, nInstances, nStart, nStartInstance);
 }
 
+static void __stdcall CopySubresourceRegion(ID3D10Device* pDevice, ID3D10Resource* pDest, UINT nDest, UINT x, UINT y,
+                                            UINT z, ID3D10Resource* pSource, UINT nSource, const D3D10_BOX* pBox)
+{
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
+        LogCopy("copy region", pSource, pDest);
+    CopySubresourceRegionHook.stdcall<void>(pDevice, pDest, nDest, x, y, z, pSource, nSource, pBox);
+}
+
+static void __stdcall CopyResource(ID3D10Device* pDevice, ID3D10Resource* pDest, ID3D10Resource* pSource)
+{
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
+        LogCopy("copy", pSource, pDest);
+    CopyResourceHook.stdcall<void>(pDevice, pDest, pSource);
+}
+
+static void __stdcall ResolveSubresource(ID3D10Device* pDevice, ID3D10Resource* pDest, UINT nDest,
+                                         ID3D10Resource* pSource, UINT nSource, DXGI_FORMAT eFormat)
+{
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
+        LogCopy("resolve", pSource, pDest);
+    ResolveSubresourceHook.stdcall<void>(pDevice, pDest, nDest, pSource, nSource, eFormat);
+}
+
 static void __stdcall ClearRenderTargetView(ID3D10Device* pDevice, ID3D10RenderTargetView* pView, const FLOAT* pColor)
 {
-    if (Capturing())
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
     {
         ID3D10Resource* pResource = nullptr;
         if (pView)
             pView->GetResource(&pResource);
-        fprintf(pLog, "%04u clear rt %p color %.3f %.3f %.3f %.3f\n", nIndex++, static_cast<void*>(pResource),
+        fprintf(pLog, "%04u clear rt %p color %.3f %.3f %.3f %.3f", nIndex++, static_cast<void*>(pResource),
                 pColor[0], pColor[1], pColor[2], pColor[3]);
+        LogCallers();
         SafeRelease(pResource);
     }
     ClearRenderTargetViewHook.stdcall<void>(pDevice, pView, pColor);
+}
+
+static void __stdcall ClearDepthStencilView(ID3D10Device* pDevice, ID3D10DepthStencilView* pView, UINT nFlags,
+                                            FLOAT fDepth, UINT8 nStencil)
+{
+    if (const LoggedCall call(_AddressOfReturnAddress()); call)
+    {
+        fprintf(pLog, "%04u clear ds %p flags %u depth %g stencil %u", nIndex++, static_cast<void*>(pView), nFlags,
+                fDepth, nStencil);
+        LogCallers();
+    }
+    ClearDepthStencilViewHook.stdcall<void>(pDevice, pView, nFlags, fDepth, nStencil);
 }
 
 static void Install(ID3D10Device* pDevice)
@@ -1020,7 +1242,11 @@ static void Install(ID3D10Device* pDevice)
     DrawHook = safetyhook::create_inline(ppVTable[nDrawSlot], Draw);
     DrawIndexedInstancedHook = safetyhook::create_inline(ppVTable[nDrawIndexedInstancedSlot], DrawIndexedInstanced);
     DrawInstancedHook = safetyhook::create_inline(ppVTable[nDrawInstancedSlot], DrawInstanced);
+    CopySubresourceRegionHook = safetyhook::create_inline(ppVTable[nCopySubresourceRegionSlot], CopySubresourceRegion);
+    CopyResourceHook = safetyhook::create_inline(ppVTable[nCopyResourceSlot], CopyResource);
     ClearRenderTargetViewHook = safetyhook::create_inline(ppVTable[nClearRenderTargetViewSlot], ClearRenderTargetView);
+    ClearDepthStencilViewHook = safetyhook::create_inline(ppVTable[nClearDepthStencilViewSlot], ClearDepthStencilView);
+    ResolveSubresourceHook = safetyhook::create_inline(ppVTable[nResolveSubresourceSlot], ResolveSubresource);
     CreateVertexShaderHook = safetyhook::create_inline(ppVTable[nCreateVertexShaderSlot], CreateVertexShader);
     CreatePixelShaderHook = safetyhook::create_inline(ppVTable[nCreatePixelShaderSlot], CreatePixelShader);
 }
@@ -1034,6 +1260,7 @@ static void FrameEnd(ID3D10Device* pDevice, IDXGISwapChain* pSwapChain)
     if (!UpdateCapture())
         return;
 
+    const LoggedCall call;
     StepTarget(pDevice, nullptr);
 
     // Fetched fresh: a held reference to buffer zero fails the next ResizeBuffers.
@@ -1044,7 +1271,7 @@ static void FrameEnd(ID3D10Device* pDevice, IDXGISwapChain* pSwapChain)
         SaveResource(pDevice, pBackBuffer, "final");
         pBackBuffer->Release();
     }
-    Stop();
+    Finish();
 }
 
 }
@@ -1059,7 +1286,14 @@ public:
     {
         JackalFix::onDuniaInitEvent() += []()
         {
-            ApplyAndWatch([]() { nCaptureKey = ParseKeyName(JackalFixSettings.GetString(PREF_DEBUGCAPTUREKEY)); });
+            ApplyAndWatch([]()
+            {
+                nCaptureKey = ParseKeyName(JackalFixSettings.GetString(PREF_DEBUGCAPTUREKEY));
+
+                static bool bWatching = false;
+                if (nCaptureKey && !std::exchange(bWatching, true))
+                    CreateThreadAutoClose(nullptr, 0, WatchKey, nullptr, 0, nullptr);
+            });
         };
 
         JackalFix::onFrameEndDX9Event().add([](void* pDevice)
@@ -1077,6 +1311,7 @@ public:
         // A held D3D9 target outliving Reset would fail it.
         JackalFix::onDeviceResetEvent() += []()
         {
+            const LoggedCall call;
             SafeRelease(dx9::pLastTarget);
             Stop();
         };

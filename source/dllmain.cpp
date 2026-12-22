@@ -61,6 +61,7 @@ import hudfixes;
 import debug;
 import framecapture;
 import logging;
+import crashdump;
 import effectsorting;
 import jackalfixmenu;
 import settingspanel;
