@@ -21,9 +21,8 @@ assignees: ''
 ## Crashdumps
 
 <!-- If your issue involves the game crashing, please include a crash dump if possible.-->
-<!-- Go to your game's main folder (where the game's .exe file is located) and create a new folder named exactly CrashDumps.-->
-<!-- Open the game and try to reproduce the crash.-->
-<!-- After the game crashes, open the CrashDumps folder and look for the newest .dmp file. The .dmp file is required when reporting a crash.-->
+<!-- The game creates a CrashDumps folder next to its .exe file when it crashes.-->
+<!-- Open that folder and look for the newest .dmp file. The .dmp file is required when reporting a crash.-->
 <!-- If a .log file was also generated, please include it as well.-->
 <!-- Please zip the crash dump files before uploading them. If they are too large to upload directly, use a file hosting service such as Google Drive, OneDrive, or Dropbox and include a publicly accessible link here.-->
 <!-- Your issue report may be closed if you do not include a crash dump when reporting a crash.-->
