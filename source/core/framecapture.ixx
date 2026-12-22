@@ -9,7 +9,6 @@ module;
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include <d3d9.h>
 #include <d3d10.h>
@@ -28,8 +27,9 @@ import settings;
 import debug;
 
 // One frame, frame end to frame end: a line per draw, clear and copy in frame.txt with the code that
-// made it, each render target saved as the frame moves off it, the finished backbuffer last. D3D9
-// shaders as disassembly. state.dmp holds the threads and memory the frame ended with.
+// made it, each render target saved as the frame moves off it, the finished backbuffer last. Shaders
+// are named by a hash of their code, the same in every capture. state.dmp holds the threads and
+// memory the frame ended with.
 
 template<typename T>
 static void SafeRelease(T*& ptr)
@@ -43,7 +43,7 @@ static std::atomic<bool> bWanted = false; // stays set while no frame ends
 static FILE* pLog = nullptr;
 static std::filesystem::path CaptureDir;
 static uint32_t nIndex = 0;
-static std::unordered_set<void*> SavedShaders;
+static std::unordered_map<void*, uint64_t> ShaderHashes; // of the shaders this capture saved
 
 // Larger side kept at or under this; a 12288 wide shadow atlas is 200 MB as a bitmap.
 static constexpr uint32_t nMaxSavedSide = 4096;
@@ -244,6 +244,63 @@ static void WriteBmp(const char* szName, Layout eLayout, const uint8_t* pBits, u
     fclose(f);
 }
 
+// The exponent bits of each channel in a word of a float target.
+static std::vector<uint32_t> ExponentMasks(Layout eLayout)
+{
+    switch (eLayout)
+    {
+    case Layout::RGBA32F:
+    case Layout::R32F:
+        return { 0x7F800000 };
+    case Layout::RGBA16F:
+    case Layout::RG16F:
+        return { 0x00007C00, 0x7C000000 };
+    case Layout::R16F:
+        return { 0x00007C00 };
+    case Layout::R11G11B10F:
+        return { 0x000007C0, 0x003E0000, 0xF8000000 };
+    default:
+        return {};
+    }
+}
+
+// NaN and infinite values have every exponent bit set. No line when there are none.
+static void LogNotFinite(Layout eLayout, const uint8_t* pBits, uint32_t nPitch, uint32_t w, uint32_t h)
+{
+    const auto vMasks = ExponentMasks(eLayout);
+    if (vMasks.empty())
+        return;
+
+    const uint32_t nBpp = BytesPerPixel(eLayout);
+    const uint32_t nWord = (std::min)(nBpp, 4u);
+    uint32_t nValues = 0;
+    uint32_t nFirstX = 0;
+    uint32_t nFirstY = 0;
+    for (uint32_t y = 0; y < h; y++)
+    {
+        const auto* pRow = pBits + static_cast<size_t>(y) * nPitch;
+        for (uint32_t nByte = 0; nByte < w * nBpp; nByte += nWord)
+        {
+            uint32_t n = 0;
+            std::memcpy(&n, pRow + nByte, nWord);
+            for (const auto nMask : vMasks)
+            {
+                if ((n & nMask) != nMask)
+                    continue;
+
+                if (nValues++ == 0)
+                {
+                    nFirstX = nByte / nBpp;
+                    nFirstY = y;
+                }
+            }
+        }
+    }
+
+    if (nValues != 0)
+        fprintf(pLog, "     %u values not finite, first at %u %u\n", nValues, nFirstX, nFirstY);
+}
+
 // Capture lifetime
 
 static std::filesystem::path MakeFolder(const char* szPrefix)
@@ -264,7 +321,7 @@ static void Start()
     CaptureDir = MakeFolder("");
     pLog = _wfopen((CaptureDir / "frame.txt").c_str(), L"w");
     nIndex = 0;
-    SavedShaders.clear();
+    ShaderHashes.clear();
 }
 
 static void Stop()
@@ -419,7 +476,9 @@ static void LogCallers()
     fputc('\n', pLog);
 }
 
-// Disassembly for D3D9 shaders, through the system compiler.
+// Shaders
+
+// Disassembly through the system compiler.
 using D3DDisassemble_t = HRESULT(WINAPI*)(LPCVOID, SIZE_T, UINT, LPCSTR, ID3DBlob**);
 
 static D3DDisassemble_t Disassembler()
@@ -432,6 +491,44 @@ static D3DDisassemble_t Disassembler()
         return hModule ? reinterpret_cast<D3DDisassemble_t>(GetProcAddress(hModule, "D3DDisassemble")) : nullptr;
     }();
     return pDisassemble;
+}
+
+static void SaveFile(const std::filesystem::path& path, const void* pData, size_t nSize)
+{
+    if (FILE* f = _wfopen(path.c_str(), L"wb"))
+    {
+        fwrite(pData, 1, nSize, f);
+        fclose(f);
+    }
+}
+
+// FNV-1a
+static uint64_t HashCode(const std::vector<uint8_t>& vCode)
+{
+    uint64_t nHash = 0xCBF29CE484222325;
+    for (const auto nByte : vCode)
+        nHash = (nHash ^ nByte) * 0x100000001B3;
+    return nHash;
+}
+
+// Compiled code and disassembly, named by the hash it returns.
+static uint64_t SaveShader(const char* szKind, const std::vector<uint8_t>& vCode)
+{
+    const auto nHash = HashCode(vCode);
+    char szName[32];
+    snprintf(szName, sizeof(szName), "%s_%016llx", szKind, nHash);
+
+    std::error_code ec;
+    const auto folder = CaptureDir / "shaders";
+    std::filesystem::create_directories(folder, ec);
+    SaveFile(folder / (std::string(szName) + ".cso"), vCode.data(), vCode.size());
+
+    ID3DBlob* pText = nullptr;
+    const auto pDisassemble = Disassembler();
+    if (pDisassemble && SUCCEEDED(pDisassemble(vCode.data(), vCode.size(), 0, nullptr, &pText)) && pText)
+        SaveFile(folder / (std::string(szName) + ".asm"), pText->GetBufferPointer(), pText->GetBufferSize() - 1);
+    SafeRelease(pText);
+    return nHash;
 }
 
 // Direct3D 9
@@ -509,7 +606,9 @@ static void SaveSurface(IDirect3DDevice9* pDevice, IDirect3DSurface9* pSurface, 
         && SUCCEEDED(pDevice->GetRenderTargetData(pSource, pSystem))
         && SUCCEEDED(pSystem->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
     {
-        WriteBmp(szName, eLayout, static_cast<const uint8_t*>(locked.pBits), locked.Pitch, desc.Width, desc.Height);
+        const auto* pBits = static_cast<const uint8_t*>(locked.pBits);
+        WriteBmp(szName, eLayout, pBits, locked.Pitch, desc.Width, desc.Height);
+        LogNotFinite(eLayout, pBits, locked.Pitch, desc.Width, desc.Height);
         pSystem->UnlockRect();
     }
 
@@ -536,31 +635,22 @@ static void StepTarget(IDirect3DDevice9* pDevice, IDirect3DSurface9* pTarget)
         pLastTarget->AddRef();
 }
 
+// Zero when there is no shader or its code cannot be read.
 template<typename Shader>
-static void SaveShader(const char* szKind, Shader* pShader)
+static uint64_t ShaderHash(const char* szKind, Shader* pShader)
 {
-    if (!pShader || !SavedShaders.insert(pShader).second)
-        return;
+    if (!pShader)
+        return 0;
 
+    const auto [entry, bNew] = ShaderHashes.try_emplace(pShader, 0);
     UINT nSize = 0;
-    auto pDisassemble = Disassembler();
-    if (!pDisassemble || FAILED(pShader->GetFunction(nullptr, &nSize)) || nSize == 0)
-        return;
+    if (!bNew || FAILED(pShader->GetFunction(nullptr, &nSize)))
+        return entry->second;
 
     std::vector<uint8_t> vCode(nSize);
-    ID3DBlob* pText = nullptr;
-    if (SUCCEEDED(pShader->GetFunction(vCode.data(), &nSize))
-        && SUCCEEDED(pDisassemble(vCode.data(), nSize, 0, nullptr, &pText)) && pText)
-    {
-        char szName[48];
-        snprintf(szName, sizeof(szName), "%s_%p.asm", szKind, static_cast<void*>(pShader));
-        if (FILE* f = _wfopen((CaptureDir / szName).c_str(), L"w"))
-        {
-            fwrite(pText->GetBufferPointer(), 1, pText->GetBufferSize() - 1, f);
-            fclose(f);
-        }
-    }
-    SafeRelease(pText);
+    if (SUCCEEDED(pShader->GetFunction(vCode.data(), &nSize)))
+        entry->second = SaveShader(szKind, vCode);
+    return entry->second;
 }
 
 static void LogDraw(IDirect3DDevice9* pDevice, const char* szKind, uint32_t nPrim, uint32_t nCount)
@@ -580,9 +670,10 @@ static void LogDraw(IDirect3DDevice9* pDevice, const char* szKind, uint32_t nPri
     if (pTarget)
         pTarget->GetDesc(&desc);
 
-    fprintf(pLog, "%04u %s prim %u count %u rt %p %ux%u fmt %u ds %p vs %p ps %p", nIndex++, szKind, nPrim, nCount,
-            static_cast<void*>(pTarget), desc.Width, desc.Height, desc.Format, static_cast<void*>(pDepth),
-            static_cast<void*>(pVertex), static_cast<void*>(pPixel));
+    fprintf(pLog, "%04u %s prim %u count %u rt %p %ux%u fmt %u ds %p", nIndex++, szKind, nPrim, nCount,
+            static_cast<void*>(pTarget), desc.Width, desc.Height, desc.Format, static_cast<void*>(pDepth));
+    fprintf(pLog, " vs %p %016llx ps %p %016llx", static_cast<void*>(pVertex), ShaderHash("vs", pVertex),
+            static_cast<void*>(pPixel), ShaderHash("ps", pPixel));
 
     for (DWORD i = 0; i < 8; i++)
     {
@@ -594,13 +685,68 @@ static void LogDraw(IDirect3DDevice9* pDevice, const char* szKind, uint32_t nPri
     }
     LogCallers();
 
-    SaveShader("vs", pVertex);
-    SaveShader("ps", pPixel);
-
     SafeRelease(pPixel);
     SafeRelease(pVertex);
     SafeRelease(pDepth);
     SafeRelease(pTarget);
+}
+
+struct CountedDraw
+{
+    uint32_t nDraw;
+    IDirect3DQuery9* pQuery;
+};
+static std::vector<CountedDraw> CountedDraws;
+
+// Logs a draw and makes it, counting the samples it passes.
+template<typename Call>
+static HRESULT LoggedDraw(IDirect3DDevice9* pDevice, const void* pStack, const char* szKind, uint32_t nPrim,
+                          uint32_t nCount, Call draw)
+{
+    const LoggedCall call(pStack);
+    if (!call)
+        return draw();
+
+    CountedDraw counted{ nIndex, nullptr };
+    LogDraw(pDevice, szKind, nPrim, nCount);
+    if (SUCCEEDED(pDevice->CreateQuery(D3DQUERYTYPE_OCCLUSION, &counted.pQuery)))
+        counted.pQuery->Issue(D3DISSUE_BEGIN);
+
+    const HRESULT hr = draw();
+    if (FAILED(hr))
+        fprintf(pLog, "     refused, error 0x%08lX\n", hr);
+
+    if (counted.pQuery)
+    {
+        counted.pQuery->Issue(D3DISSUE_END);
+        CountedDraws.push_back(counted);
+    }
+    return hr;
+}
+
+static void LogCounts()
+{
+    fprintf(pLog, "samples each draw passed\n");
+    for (auto& [nDraw, pQuery] : CountedDraws)
+    {
+        DWORD nPassed = 0;
+        HRESULT hr;
+        while ((hr = pQuery->GetData(&nPassed, sizeof(nPassed), D3DGETDATA_FLUSH)) == S_FALSE)
+            SwitchToThread();
+        if (hr == S_OK)
+            fprintf(pLog, "%04u passed %lu\n", nDraw, nPassed);
+        SafeRelease(pQuery);
+    }
+    CountedDraws.clear();
+}
+
+// What a D3D9 Reset would fail over.
+static void ReleaseHeld()
+{
+    SafeRelease(pLastTarget);
+    for (auto& counted : CountedDraws)
+        SafeRelease(counted.pQuery);
+    CountedDraws.clear();
 }
 
 static void LogCopy(const char* szKind, IDirect3DSurface9* pSource, IDirect3DSurface9* pDest)
@@ -660,35 +806,39 @@ static HRESULT __stdcall Clear(IDirect3DDevice9* pDevice, DWORD nCount, const D3
 
 static HRESULT __stdcall DrawPrimitive(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, UINT nStart, UINT nCount)
 {
-    if (const LoggedCall call(_AddressOfReturnAddress()); call)
-        LogDraw(pDevice, "draw", ePrim, nCount);
-    return DrawPrimitiveHook.stdcall<HRESULT>(pDevice, ePrim, nStart, nCount);
+    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw", ePrim, nCount, [&]()
+    {
+        return DrawPrimitiveHook.stdcall<HRESULT>(pDevice, ePrim, nStart, nCount);
+    });
 }
 
 static HRESULT __stdcall DrawIndexedPrimitive(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, INT nBase,
                                               UINT nMin, UINT nVertices, UINT nStart, UINT nCount)
 {
-    if (const LoggedCall call(_AddressOfReturnAddress()); call)
-        LogDraw(pDevice, "draw indexed", ePrim, nCount);
-    return DrawIndexedPrimitiveHook.stdcall<HRESULT>(pDevice, ePrim, nBase, nMin, nVertices, nStart, nCount);
+    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed", ePrim, nCount, [&]()
+    {
+        return DrawIndexedPrimitiveHook.stdcall<HRESULT>(pDevice, ePrim, nBase, nMin, nVertices, nStart, nCount);
+    });
 }
 
 static HRESULT __stdcall DrawPrimitiveUP(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, UINT nCount,
                                          const void* pData, UINT nStride)
 {
-    if (const LoggedCall call(_AddressOfReturnAddress()); call)
-        LogDraw(pDevice, "draw up", ePrim, nCount);
-    return DrawPrimitiveUPHook.stdcall<HRESULT>(pDevice, ePrim, nCount, pData, nStride);
+    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw up", ePrim, nCount, [&]()
+    {
+        return DrawPrimitiveUPHook.stdcall<HRESULT>(pDevice, ePrim, nCount, pData, nStride);
+    });
 }
 
 static HRESULT __stdcall DrawIndexedPrimitiveUP(IDirect3DDevice9* pDevice, D3DPRIMITIVETYPE ePrim, UINT nMin,
                                                 UINT nVertices, UINT nCount, const void* pIndices,
                                                 D3DFORMAT eIndexFormat, const void* pData, UINT nStride)
 {
-    if (const LoggedCall call(_AddressOfReturnAddress()); call)
-        LogDraw(pDevice, "draw indexed up", ePrim, nCount);
-    return DrawIndexedPrimitiveUPHook.stdcall<HRESULT>(pDevice, ePrim, nMin, nVertices, nCount, pIndices,
-                                                       eIndexFormat, pData, nStride);
+    return LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed up", ePrim, nCount, [&]()
+    {
+        return DrawIndexedPrimitiveUPHook.stdcall<HRESULT>(pDevice, ePrim, nMin, nVertices, nCount, pIndices,
+                                                           eIndexFormat, pData, nStride);
+    });
 }
 
 static void Install(IDirect3DDevice9* pDevice)
@@ -721,6 +871,7 @@ static void FrameEnd(IDirect3DDevice9* pDevice)
         SaveSurface(pDevice, pBackBuffer, "final");
         pBackBuffer->Release();
     }
+    LogCounts();
     Finish();
 }
 
@@ -849,8 +1000,9 @@ static void SaveResource(ID3D10Device* pDevice, ID3D10Resource* pResource, const
         pDevice->CopySubresourceRegion(pStaging, 0, 0, 0, 0, pSource, 0, nullptr);
         if (SUCCEEDED(pStaging->Map(0, D3D10_MAP_READ, 0, &mapped)))
         {
-            WriteBmp(szName, eLayout, static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, desc.Width,
-                     desc.Height);
+            const auto* pBits = static_cast<const uint8_t*>(mapped.pData);
+            WriteBmp(szName, eLayout, pBits, mapped.RowPitch, desc.Width, desc.Height);
+            LogNotFinite(eLayout, pBits, mapped.RowPitch, desc.Width, desc.Height);
             pStaging->Unmap(0);
         }
     }
@@ -1036,23 +1188,20 @@ static void RememberCode(void* pShader, const void* pCode, SIZE_T nSize)
     ShaderCode[pShader].assign(pBytes, pBytes + nSize);
 }
 
-static void SaveCode(const char* szKind, void* pShader)
+// Zero when there is no shader or it was made before the hooks.
+static uint64_t ShaderHash(const char* szKind, void* pShader)
 {
-    if (!pShader || !SavedShaders.insert(pShader).second)
-        return;
+    if (!pShader)
+        return 0;
+
+    const auto [entry, bNew] = ShaderHashes.try_emplace(pShader, 0);
+    if (!bNew)
+        return entry->second;
 
     std::lock_guard lock(CodeLock);
-    const auto it = ShaderCode.find(pShader);
-    if (it == ShaderCode.end())
-        return;
-
-    char szName[48];
-    snprintf(szName, sizeof(szName), "%s_%p.dxbc", szKind, pShader);
-    if (FILE* f = _wfopen((CaptureDir / szName).c_str(), L"wb"))
-    {
-        fwrite(it->second.data(), 1, it->second.size(), f);
-        fclose(f);
-    }
+    if (const auto code = ShaderCode.find(pShader); code != ShaderCode.end())
+        entry->second = SaveShader(szKind, code->second);
+    return entry->second;
 }
 
 static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, uint32_t nInstances)
@@ -1064,8 +1213,6 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     pDevice->OMGetRenderTargets(1, &pTargetView, &pDepthView);
     pDevice->VSGetShader(&pVertex);
     pDevice->PSGetShader(&pPixel);
-    SaveCode("vs", pVertex);
-    SaveCode("ps", pPixel);
 
     ID3D10Resource* pTarget = nullptr;
     if (pTargetView)
@@ -1076,9 +1223,10 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     D3D10_PRIMITIVE_TOPOLOGY eTopology = D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED;
     pDevice->IAGetPrimitiveTopology(&eTopology);
 
-    fprintf(pLog, "%04u %s topology %u count %u instances %u rt %p ds %p vs %p ps %p", nIndex++, szKind, eTopology,
-            nCount, nInstances, static_cast<void*>(pTarget), static_cast<void*>(pDepthView),
-            static_cast<void*>(pVertex), static_cast<void*>(pPixel));
+    fprintf(pLog, "%04u %s topology %u count %u instances %u rt %p ds %p", nIndex++, szKind, eTopology, nCount,
+            nInstances, static_cast<void*>(pTarget), static_cast<void*>(pDepthView));
+    fprintf(pLog, " vs %p %016llx ps %p %016llx", static_cast<void*>(pVertex), ShaderHash("vs", pVertex),
+            static_cast<void*>(pPixel), ShaderHash("ps", pPixel));
 
     ID3D10ShaderResourceView* pViews[8]{};
     pDevice->PSGetShaderResources(0, 8, pViews);
@@ -1103,6 +1251,52 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     SafeRelease(pVertex);
     SafeRelease(pDepthView);
     SafeRelease(pTargetView);
+}
+
+struct CountedDraw
+{
+    uint32_t nDraw;
+    ID3D10Query* pQuery;
+};
+static std::vector<CountedDraw> CountedDraws;
+
+// Logs a draw and makes it, counting the samples it passes.
+template<typename Call>
+static void LoggedDraw(ID3D10Device* pDevice, const void* pStack, const char* szKind, uint32_t nCount,
+                       uint32_t nInstances, Call draw)
+{
+    const LoggedCall call(pStack);
+    if (!call)
+        return draw();
+
+    CountedDraw counted{ nIndex, nullptr };
+    LogDraw(pDevice, szKind, nCount, nInstances);
+    const D3D10_QUERY_DESC desc{ D3D10_QUERY_OCCLUSION, 0 };
+    if (SUCCEEDED(pDevice->CreateQuery(&desc, &counted.pQuery)))
+        counted.pQuery->Begin();
+
+    draw();
+    if (counted.pQuery)
+    {
+        counted.pQuery->End();
+        CountedDraws.push_back(counted);
+    }
+}
+
+static void LogCounts()
+{
+    fprintf(pLog, "samples each draw passed\n");
+    for (auto& [nDraw, pQuery] : CountedDraws)
+    {
+        UINT64 nPassed = 0;
+        HRESULT hr;
+        while ((hr = pQuery->GetData(&nPassed, sizeof(nPassed), 0)) == S_FALSE)
+            SwitchToThread();
+        if (hr == S_OK)
+            fprintf(pLog, "%04u passed %llu\n", nDraw, nPassed);
+        SafeRelease(pQuery);
+    }
+    CountedDraws.clear();
 }
 
 static void LogCopy(const char* szKind, ID3D10Resource* pSource, ID3D10Resource* pDest)
@@ -1157,32 +1351,36 @@ static HRESULT STDMETHODCALLTYPE CreatePixelShader(ID3D10Device* pDevice, const 
 
 static void __stdcall DrawIndexed(ID3D10Device* pDevice, UINT nCount, UINT nStart, INT nBase)
 {
-    if (const LoggedCall call(_AddressOfReturnAddress()); call)
-        LogDraw(pDevice, "draw indexed", nCount, 1);
-    DrawIndexedHook.stdcall<void>(pDevice, nCount, nStart, nBase);
+    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed", nCount, 1, [&]()
+    {
+        DrawIndexedHook.stdcall<void>(pDevice, nCount, nStart, nBase);
+    });
 }
 
 static void __stdcall Draw(ID3D10Device* pDevice, UINT nCount, UINT nStart)
 {
-    if (const LoggedCall call(_AddressOfReturnAddress()); call)
-        LogDraw(pDevice, "draw", nCount, 1);
-    DrawHook.stdcall<void>(pDevice, nCount, nStart);
+    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw", nCount, 1, [&]()
+    {
+        DrawHook.stdcall<void>(pDevice, nCount, nStart);
+    });
 }
 
 static void __stdcall DrawIndexedInstanced(ID3D10Device* pDevice, UINT nCount, UINT nInstances, UINT nStart,
                                            INT nBase, UINT nStartInstance)
 {
-    if (const LoggedCall call(_AddressOfReturnAddress()); call)
-        LogDraw(pDevice, "draw indexed instanced", nCount, nInstances);
-    DrawIndexedInstancedHook.stdcall<void>(pDevice, nCount, nInstances, nStart, nBase, nStartInstance);
+    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw indexed instanced", nCount, nInstances, [&]()
+    {
+        DrawIndexedInstancedHook.stdcall<void>(pDevice, nCount, nInstances, nStart, nBase, nStartInstance);
+    });
 }
 
 static void __stdcall DrawInstanced(ID3D10Device* pDevice, UINT nCount, UINT nInstances, UINT nStart,
                                     UINT nStartInstance)
 {
-    if (const LoggedCall call(_AddressOfReturnAddress()); call)
-        LogDraw(pDevice, "draw instanced", nCount, nInstances);
-    DrawInstancedHook.stdcall<void>(pDevice, nCount, nInstances, nStart, nStartInstance);
+    LoggedDraw(pDevice, _AddressOfReturnAddress(), "draw instanced", nCount, nInstances, [&]()
+    {
+        DrawInstancedHook.stdcall<void>(pDevice, nCount, nInstances, nStart, nStartInstance);
+    });
 }
 
 static void __stdcall CopySubresourceRegion(ID3D10Device* pDevice, ID3D10Resource* pDest, UINT nDest, UINT x, UINT y,
@@ -1271,6 +1469,7 @@ static void FrameEnd(ID3D10Device* pDevice, IDXGISwapChain* pSwapChain)
         SaveResource(pDevice, pBackBuffer, "final");
         pBackBuffer->Release();
     }
+    LogCounts();
     Finish();
 }
 
@@ -1308,11 +1507,10 @@ public:
                 dx10::FrameEnd(static_cast<ID3D10Device*>(pDevice), static_cast<IDXGISwapChain*>(pSwapChain));
         }, nAfterPanelPriority);
 
-        // A held D3D9 target outliving Reset would fail it.
         JackalFix::onDeviceResetEvent() += []()
         {
             const LoggedCall call;
-            SafeRelease(dx9::pLastTarget);
+            dx9::ReleaseHeld();
             Stop();
         };
     }
