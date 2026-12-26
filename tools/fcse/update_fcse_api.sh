@@ -9,7 +9,8 @@ tag=$(git ls-remote --tags --refs https://github.com/jbebe/farcry-sdk.git 'refs/
 [ -n "$tag" ] || { echo "no fcse-* tag found" >&2; exit 1; }
 
 tmp=$(mktemp)
-curl -fsSL "https://raw.githubusercontent.com/jbebe/farcry-sdk/$tag/tools/FCSE/include/fcse_api.h" -o "$tmp"
+# Retried: raw.githubusercontent.com answers 503 now and then.
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 15 "https://raw.githubusercontent.com/jbebe/farcry-sdk/$tag/tools/FCSE/include/fcse_api.h" -o "$tmp"
 grep -q '#define FCSE_API_VERSION' "$tmp" || { echo "downloaded header has no FCSE_API_VERSION" >&2; exit 1; }
 
 {
