@@ -128,6 +128,11 @@ float SceneDepth(float2 uv)
 }
 
 float Noise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
+
+// 4x4 ordered dither.
+float Dither2(float2 p) { p = floor(p); return frac(p.x * 0.5 + p.y * p.y * 0.75); }
+float Dither(float2 p) { return Dither2(p * 0.5) * 0.25 + Dither2(p); }
+
 float2 Ndc(float2 uv) { return uv * float2(2.0, -2.0) + float2(-1.0, 1.0); }
 float2 ViewSlope(float2 uv) { return Ndc(uv) / g_Proj.xy; }
 
@@ -456,7 +461,7 @@ float4 main(float2 uv : TEXCOORD0) : TARGET
 
     float3 dir = RayDir(block + g_Frame.yz + 0.5);
     float2 t = LayerHit(dir);
-    float jitter = frac(Noise(q) + g_Frame.x * 0.618034);
+    float jitter = frac(Dither(q) + g_Frame.x * 0.618034);
     float4 cur = t.x < t.y ? March(dir, t, jitter) : float4(0.0, 0.0, 0.0, 1.0);
     if (!Finite(cur))
         cur = float4(0.0, 0.0, 0.0, 1.0);
@@ -466,7 +471,8 @@ float4 main(float2 uv : TEXCOORD0) : TARGET
 #endif
 
 #ifdef CLOUD_COMPOSITE
-// Over the sky and whatever lies past the layer's entry: the texels around the pixel that marched.
+// Over the sky and whatever lies past the layer's entry: the texels around the pixel that marched. Two
+// texels each way sample a quarter step apart, so their mean hides the steps.
 float4 main(float2 uv : TEXCOORD0) : TARGET
 {
     float depth = SceneDepth(uv);
@@ -474,16 +480,16 @@ float4 main(float2 uv : TEXCOORD0) : TARGET
     float2 t = LayerHit(RayDir(uv * g_Size.xy));
     if (t.x >= t.y || depth * sqrt(1.0 + dot(v, v)) < t.x)
         return float4(0.0, 0.0, 0.0, 1.0);
-    float2 q = uv * g_Size.zw - 0.5;
+    float2 q = uv * g_Size.zw - 1.0;
     float2 base = floor(q);
     float2 f = q - base;
     float4 sum = 0.0;
     float weight = 0.0;
-    [unroll] for (int i = 0; i < 4; i++)
+    [unroll] for (int i = 0; i < 9; i++)
     {
-        float2 o = float2(i % 2, i / 2);
+        float2 o = float2(i % 3, i / 3);
         float4 c = Fetch(g_Input, (base + o + 0.5) / g_Size.zw);
-        float2 bw = lerp(1.0 - f, f, o);
+        float2 bw = saturate(min(1.0 - f + o, f + 2.0 - o));  // 1 - f, 1, f
         float w = c.a >= 0.0 ? bw.x * bw.y + 1e-4 : 0.0;
         sum += c * w;
         weight += w;
