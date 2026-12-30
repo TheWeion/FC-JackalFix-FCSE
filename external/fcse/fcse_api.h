@@ -1,4 +1,4 @@
-// Vendored verbatim from FCSE's tools/FCSE/include/fcse_api.h at tag fcse-1.5.1.
+// Vendored verbatim from FCSE's tools/FCSE/include/fcse_api.h at tag fcse-1.5.2.
 // Re-run tools/fcse/update_fcse_api.sh rather than editing here; the loader and the plugin must agree exactly.
 
 // Public ABI for FCSE (Far Cry Script Extender) plugins.
