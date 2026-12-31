@@ -28,7 +28,7 @@ release says which FCSE release that is.
   two mods hook the same one.
 - **Large Address Aware is dropped.** `FCSE.exe` is already linked with the flag.
 - **The update check is dropped.** It offers the `.asi` release, which is not the build installed here.
-- **The Debug settings appear greyed out.** To change them, edit `bin\fcse.ini`.
+- **The Debug keys are typed in**, as a key name such as `F1` or `NUMPAD5`. As upstream, the Debug settings are ignored in multiplayer.
 - **Internal Resolution X and Y are typed in** rather than chosen as a percentage of the window.
 - **Settings keep upstream's ranges, and each option is a fixed choice.** FCSE stores a choice by its
   label, so a hand-edited value that is not one of the choices falls back to the default.

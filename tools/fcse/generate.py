@@ -29,10 +29,6 @@ NO_ROW = {
     "PREF_LARGEADDRESSAWARE": "FCSE.exe is linked large address aware already",
 }
 
-# The ini section whose rows show greyed: FCSE settles a row's flags once at startup, so the menu's
-# "locked in multiplayer" rule becomes "edit bin\fcse.ini".
-DISABLED_SECTION = "Debug"
-
 # FCSE's page is one flat list, so rows from these menu sections, whose labels lean on the section
 # heading ("Geometry", "Look Sensitivity"), carry its name.
 PREFIXED_SECTIONS = {"Beyond Ultra", "Controller"}
@@ -292,7 +288,9 @@ def build_specs(prefs, reads, rows, choices, ini):
             continue
 
         name, row, dflt = c_str(names[pref]), rows.get(pref), default(pref)
-        disabled = ", true" if r["section"] == DISABLED_SECTION else ""
+        # Not greyed: FCSE settles flags once at startup, and debug.ixx already ignores [Debug] in
+        # multiplayer, so upstream's lock-out holds without it.
+        disabled = ""
         kind = row["kind"] if row else None
 
         def need(t):
